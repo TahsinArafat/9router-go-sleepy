@@ -38,7 +38,7 @@ score.
     <img src="https://avatars.githubusercontent.com/u/131765086?v=4&s=200" alt="Alexander Davin Kristanto" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/lw-xiong">Alexander Davin Kristanto</a></p>
     <p class="contrib-login">@lw-xiong</p>
-    <p class="contrib-count">310 commits</p>
+    <p class="contrib-count">311 commits</p>
   </div>
 
   <div class="contrib-card">
@@ -80,14 +80,14 @@ score.
     <img src="https://avatars.githubusercontent.com/u/146520753?v=4&s=200" alt="Tahsin Arafat" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/TahsinArafat">Tahsin Arafat</a></p>
     <p class="contrib-login">@TahsinArafat</p>
-    <p class="contrib-count">10 commits</p>
+    <p class="contrib-count">11 commits</p>
   </div>
 
   <div class="contrib-card">
     <img src="https://avatars.githubusercontent.com/u/66246006?v=4&s=200" alt="Yi Zheng Wu" loading="lazy" decoding="async" width="64" height="64" />
     <p class="contrib-name"><a href="https://github.com/forggy0113">Yi Zheng Wu</a></p>
     <p class="contrib-login">@forggy0113</p>
-    <p class="contrib-count">8 commits</p>
+    <p class="contrib-count">9 commits</p>
   </div>
 
   <div class="contrib-card">

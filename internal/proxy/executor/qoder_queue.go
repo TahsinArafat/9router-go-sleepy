@@ -1,15 +1,10 @@
 package executor
 
 import (
-	"bufio"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -17,8 +12,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-
-	"9router/proxy/internal/proxy"
 )
 
 // Qoder model-queue handling — port of open-sse/shared/qoder/queue.js,
@@ -359,114 +352,3 @@ func parseQoderQueueStatus(input any) *qoderQueueStatus {
 }
 
 // qoderEnvelopeFirstFrame parses one SSE data payload as a Qoder envelope.
-func qoderEnvelopeFirstFrame(payload []byte) (qoderEnvelope, bool) {
-	var envelope qoderEnvelope
-	if err := json.Unmarshal(payload, &envelope); err != nil {
-		return envelope, false
-	}
-	return envelope, true
-}
-
-// qoderQueueInfoFromEnvelope extracts the queue signal from an envelope body
-// (a JSON string inside the envelope's body field).
-func qoderQueueInfoFromEnvelope(body jsontext.Value) *qoderQueueInfo {
-	inner := qoderEnvelopeBody(body)
-	if inner == "" {
-		return nil
-	}
-	return ParseQoderQueueInfo(inner)
-}
-
-// qoderPeekResult is the first frame of an inference response, read without
-// consuming the stream: a queued model announces itself there, and reading to
-// completion would lose the ability to hand the same response back when it
-// turns out to be a normal completion.
-type qoderPeekResult struct {
-	envelope qoderEnvelope
-	parsed   bool
-	consumed []byte // every byte read so far, for the hand-back
-	reader   io.Reader
-}
-
-// qoderPeekFirstFrame reads upstream until the first complete SSE data frame
-// and parses it as a Qoder envelope. The returned reader continues from where
-// the peek stopped (buffered bytes included), so the caller can replay the
-// consumed head plus the remainder as one intact stream.
-func qoderPeekFirstFrame(r io.Reader) (qoderPeekResult, error) {
-	br := bufio.NewReaderSize(r, 64*1024)
-	out := qoderPeekResult{reader: br}
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			out.consumed = append(out.consumed, line...)
-			trimmed := strings.TrimSpace(string(line))
-			if strings.HasPrefix(trimmed, "data:") {
-				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				if payload != "" && payload != "[DONE]" {
-					if envelope, ok := qoderEnvelopeFirstFrame([]byte(payload)); ok {
-						out.envelope = envelope
-						out.parsed = true
-					}
-					return out, nil
-				}
-			}
-		}
-		if err != nil {
-			if err == io.EOF {
-				return out, nil
-			}
-			return out, fmt.Errorf("qoder stream peek: %w", err)
-		}
-	}
-}
-
-// qoderQueueStatusQuery carries the correlation ids the status poll needs;
-// qodercli correlates the poll with the original inference request.
-type qoderQueueStatusQuery struct {
-	ModelKey     string
-	QueueType    string
-	RequestSetID string
-	RequestID    string
-	SessionID    string
-}
-
-// qoderFetchQueueStatus polls the model-queue status endpoint. The bool is
-// false when the endpoint is missing, erroring, or answering an unknown
-// shape, which the caller treats as "fall back to timed replays".
-func qoderFetchQueueStatus(ctx context.Context, client *http.Client, chatTargetURL string, creds QoderCosyCreds, q qoderQueueStatusQuery) (*qoderQueueStatus, bool) {
-	base, err := url.Parse(chatTargetURL)
-	if err != nil || base.Scheme == "" || base.Host == "" {
-		return nil, false
-	}
-	statusURL := qoderQueueStatusURL(base.Scheme+"://"+base.Host, q.RequestSetID, q.ModelKey, q.QueueType)
-
-	headers, err := buildQoderCosyHeaders(nil, statusURL, creds)
-	if err != nil {
-		return nil, false
-	}
-	headers["Accept"] = "application/json"
-	// gzip triggers signature validation on Qoder's CDN; force identity.
-	headers["Accept-Encoding"] = "identity"
-	headers["X-Request-ID"] = q.RequestID
-	headers["X-Session-ID"] = q.SessionID
-
-	pollCtx, cancel := context.WithTimeout(ctx, qoderCatalogTimeout)
-	defer cancel()
-	resp, err := proxy.DoRequest(pollCtx, client, http.MethodGet, statusURL, headers, nil)
-	if err != nil {
-		return nil, false
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, false
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, qoderMaxCatalogBytes))
-	if err != nil {
-		return nil, false
-	}
-	info := parseQoderQueueStatus(string(body))
-	if info == nil {
-		return nil, false
-	}
-	return info, true
-}

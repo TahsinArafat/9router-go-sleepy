@@ -53,6 +53,11 @@ func (h *DashboardHandler) resolveCodexResetCreditTarget(w http.ResponseWriter, 
 		handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
 		return codexResetCreditTarget{}, false
 	}
+	// A turned-off connection never has its credits read or redeemed
+	// (9router-pro v0.5.109-pro.16, operator behaviour).
+	if refuseTurnedOffConnection(w, conn) {
+		return codexResetCreditTarget{}, false
+	}
 	if conn.Provider != "codex" {
 		writePlainError(w, http.StatusBadRequest,
 			"Reset credits can only be redeemed for OpenAI Codex accounts.")
@@ -194,7 +199,7 @@ func (h *DashboardHandler) HandleConsumeCodexResetCredit(w http.ResponseWriter, 
 	}
 	chat.ClearCodexQuotaBlock(target.ConnectionID)
 	if h.Repo != nil {
-		if err := h.Repo.ResetConnectionHealthState(target.ConnectionID); err != nil {
+		if err := h.Repo.ResetConnectionHealthState(r.Context(), target.ConnectionID); err != nil {
 			log.Warn("failed to reset connection health state", "connId", target.ConnectionID, "error", err)
 		}
 	}

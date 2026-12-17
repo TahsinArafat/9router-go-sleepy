@@ -42,12 +42,21 @@ const (
 )
 
 // ForwardCommandcodeGoat routes one request onto the lane its model declares.
+// When a /v1/responses client targets a model that declares the Responses
+// lane (UpstreamSpeaksResponses returns true, so the handler skipped
+// ResponsesBridge), stay on /responses instead of falling back to /chat/completions.
 func ForwardCommandcodeGoat(w http.ResponseWriter, req *Request) error {
 	cleanModel := commandcodeGoatModel(req.Body)
 	if cleanModel == "" {
 		return fmt.Errorf("ForwardCommandcodeGoat: missing model")
 	}
-	switch providers.CommandcodeGoatTarget(cleanModel) {
+	target := providers.CommandcodeGoatTarget(cleanModel)
+	if translator.IsResponsesClient(reqCtx(req)) {
+		if mf, ok := providers.GetModelFormats("commandcode-goat", cleanModel); ok && mf.SupportsFormat(providers.FormatOpenAIResponses) {
+			target = providers.FormatOpenAIResponses
+		}
+	}
+	switch target {
 	case providers.FormatClaude:
 		return forwardCommandcodeGoatMessages(w, req, cleanModel)
 	case providers.FormatOpenAIResponses:
@@ -248,38 +257,61 @@ func commandcodeGoatDial(ctx context.Context, req *Request, url string, body []b
 
 // sanitizeCommandcodeGoatChatBody cleans up OpenAI chat request bodies before sending to
 // /provider/v1/chat/completions. The Command Code Provider API strictly validates message
-// content: null or empty-array content on user/tool/system roles returns HTTP 400
-// ("Invalid input: messages.N.content"), and foreign block types (like tool_result from
-// mixed-combo translation) must be serialized to plain text.
+// content: null, missing, or empty content on user/system roles is rejected with HTTP 400
+// (tool messages accept ""), and foreign block types (like tool_result from mixed-combo
+// translation) must be serialized to plain text. The lane answers 400 to the
+// OpenAI reasoning_effort "none", and its own "off" is refused by every model
+// that cannot turn thinking off (muse-ember), so "none" is dropped and the
+// model runs at its default.
+// shortcut: the live catalog does not say which models accept "off"; send
+// "off" per model once it does.
 func sanitizeCommandcodeGoatChatBody(body []byte) []byte {
 	var reqMap map[string]any
 	if err := json.Unmarshal(body, &reqMap); err != nil {
 		return body
 	}
-	msgs, ok := reqMap["messages"].([]any)
-	if !ok || len(msgs) == 0 {
-		return body
-	}
 	changed := false
-	for i, m := range msgs {
+	if reqMap["reasoning_effort"] == "none" {
+		delete(reqMap, "reasoning_effort")
+		changed = true
+	}
+	msgs, _ := reqMap["messages"].([]any)
+	cleaned := make([]any, 0, len(msgs))
+	for _, m := range msgs {
 		msgMap, ok := m.(map[string]any)
 		if !ok {
+			cleaned = append(cleaned, m)
 			continue
 		}
 		role, _ := msgMap["role"].(string)
 		content := msgMap["content"]
 
 		if content == nil {
-			if role == "tool" || role == "user" || role == "system" {
+			if role == "tool" {
 				msgMap["content"] = ""
-				msgs[i] = msgMap
 				changed = true
+			} else if role == "user" || role == "system" {
+				// Live validation rejects empty user/system messages with 400.
+				changed = true
+				continue
+			}
+		} else if s, ok := content.(string); ok {
+			if s == "" && (role == "user" || role == "system") {
+				changed = true
+				continue
 			}
 		} else if arr, ok := content.([]any); ok {
 			if len(arr) == 0 {
-				msgMap["content"] = ""
-				msgs[i] = msgMap
-				changed = true
+				if role == "tool" {
+					msgMap["content"] = ""
+					changed = true
+				} else if role == "user" || role == "system" {
+					changed = true
+					continue
+				} else {
+					msgMap["content"] = ""
+					changed = true
+				}
 			} else {
 				cleanParts := make([]any, 0, len(arr))
 				partChanged := false
@@ -310,22 +342,31 @@ func sanitizeCommandcodeGoatChatBody(body []byte) []byte {
 					}
 				}
 				if len(cleanParts) == 0 {
-					msgMap["content"] = ""
-					msgs[i] = msgMap
-					changed = true
+					if role == "tool" {
+						msgMap["content"] = ""
+						changed = true
+					} else if role == "user" || role == "system" {
+						changed = true
+						continue
+					} else {
+						msgMap["content"] = ""
+						changed = true
+					}
 				} else if partChanged {
 					msgMap["content"] = cleanParts
-					msgs[i] = msgMap
 					changed = true
 				}
 			}
 		}
+		cleaned = append(cleaned, msgMap)
 	}
 	if !changed {
 		return body
 	}
-	reqMap["messages"] = msgs
-	out, err := json.Marshal(reqMap)
+	if msgs != nil {
+		reqMap["messages"] = cleaned
+	}
+	out, err := json.Marshal(reqMap, json.Deterministic(true))
 	if err != nil {
 		return body
 	}

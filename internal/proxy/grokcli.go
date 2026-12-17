@@ -172,7 +172,7 @@ func ForwardKiro(ctx context.Context, client *http.Client, cfg *providers.Provid
 		if effectiveArn := providers.KiroEffectiveProfileARN(authMethod, strings.TrimSpace(rawProfileArn)); effectiveArn != "" {
 			headers["x-amzn-codewhisperer-profile-arn"] = effectiveArn
 		}
-		if tokenType := kiroTokenType(psd); tokenType != "" {
+		if tokenType := providers.KiroTokenType(authMethod); tokenType != "" {
 			headers["TokenType"] = tokenType
 		}
 		setAuth(headers, cfg, apiKey)
@@ -222,20 +222,6 @@ func resolveKiroMachineIDWithRefresh(psd map[string]any, refreshToken, accessTok
 
 func kiroServiceUserAgent(psd map[string]any, accessToken string) (string, string) {
 	return kiroidentity.Headers(kiroidentity.Seed(psd, "", accessToken), "streaming")
-}
-
-// kiroTokenType mirrors upstream buildHeaders: API-key connections announce
-// TokenType=API_KEY, enterprise IdP tokens EXTERNAL_IDP, everything else sends
-// no TokenType at all.
-func kiroTokenType(psd map[string]any) string {
-	switch authMethod, _ := psd["authMethod"].(string); authMethod {
-	case "api_key":
-		return "API_KEY"
-	case "external_idp":
-		return "EXTERNAL_IDP"
-	default:
-		return ""
-	}
 }
 
 // kiroEndpointFallbackStatus is upstream KIRO_ENDPOINT_FALLBACK_STATUSES: an
@@ -385,7 +371,7 @@ func ForwardCommandcode(ctx context.Context, client *http.Client, cfg *providers
 	headers := map[string]string{
 		"Content-Type":           "application/json",
 		"Authorization":          "Bearer " + apiKey,
-		"x-command-code-version": "1.88.0",
+		"x-command-code-version": "1.88.5",
 		"x-cli-environment":      "production",
 		"Accept":                 "text/event-stream",
 	}

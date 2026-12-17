@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -182,7 +180,44 @@ func runColdTurn(ctx context.Context, opts TurnOptions, bin, canonical string, p
 	if err := json.Unmarshal(newResult, &session); err != nil || session.SessionID == "" {
 		return fmt.Errorf("agy-acp: session/new returned no sessionId")
 	}
+	// session/new opens the session on the account default: agy 1.5.23
+	// ignores the model field (live capture 2026-12-03, session/new with
+	// "model":"gemini-4-hydrogen-medium" still answered
+	// currentModelId=gemini-4-hydrogen-high). The explicit switch is what
+	// honours the requested model.
+	if err := selectModel(ctx, client, session.SessionID, canonical); err != nil {
+		return err
+	}
 	return streamPrompt(ctx, client, session.SessionID, prompt, bridge, onEvent)
+}
+
+// selectModel switches the session to the requested model. agy answers
+// -32602 "Unknown model ID" for a model the account does not offer; that is
+// a model the caller asked for and cannot get, so it must fail loudly
+// instead of silently serving the account default.
+func selectModel(ctx context.Context, client *Client, sessionID, model string) error {
+	if model == "" {
+		return nil
+	}
+	_, err := client.Call(ctx, "session/set_model", map[string]any{
+		"sessionId": sessionID,
+		"modelId":   model,
+	})
+	if err == nil {
+		return nil
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		if rpcErr.Code == jsonRPCMethodNotFound {
+			// Older agy has no session/set_model and honours session/new's
+			// model field instead.
+			return nil
+		}
+		if rpcErr.Code == jsonRPCInvalidParams && strings.Contains(strings.ToLower(rpcErr.Message), "unknown model") {
+			return fmt.Errorf("%w: agy does not offer %q", ErrNoModel, model)
+		}
+	}
+	return classifyError(err)
 }
 
 // errStatusOnly signals that agy ended a turn with only a deferred-status
@@ -266,7 +301,7 @@ func streamPromptOnce(ctx context.Context, client *Client, sid string, prompt []
 		lead.Reset()
 		return emit(TurnEvent{Kind: UpdateText, Text: text})
 	}
-	handleNote := func(note notification) (bool, error) {
+	handleNote := func(note Notification) (bool, error) {
 		if note.Method != "session/update" && note.Method != "$/update" {
 			return false, nil
 		}
@@ -342,7 +377,7 @@ func streamPromptOnce(ctx context.Context, client *Client, sid string, prompt []
 			case cerr := <-promptErrCh: // drain; error irrelevant on cancellation
 				_ = cerr
 			case <-promptResultCh:
-			case <-client.done:
+			case <-client.Done():
 			case <-time.After(2 * time.Second):
 			}
 		drainCancelNotes:
@@ -417,73 +452,10 @@ func streamPromptOnce(ctx context.Context, client *Client, sid string, prompt []
 				return err
 			}
 			return nil // turn ends; the client will send the result next turn
-		case <-client.done:
-			return classifyError(client.processError())
+		case <-client.Done():
+			return classifyError(client.ProcessError())
 		}
 	}
-}
-
-// isDeferredStatus reports whether the whole turn is one of agy's "I'll check
-// the model/config in the background" status lines. agy 1.5.x emits these as
-// ordinary agent_message_chunk text and ends the turn with end_turn, with no
-// answer following — the client sees one line and the stream closes. Treat it
-// as a stalled turn so the router can surface an error instead of a fake
-// empty success (and so failover can try another account).
-func isDeferredStatus(text string) bool {
-	t := strings.ToLower(strings.TrimSpace(text))
-	if t == "" || len(t) > 300 || strings.Contains(t, "\n") {
-		return false
-	}
-	// agy's own status (English) or the model's translated status (Indonesian
-	// "di latar belakang") both count. Require a check/model/config word plus
-	// a background phrase so ordinary prose that mentions "model" is safe.
-	hasCheck := strings.Contains(t, "checking") || strings.Contains(t, "check ") ||
-		strings.Contains(t, "model") || strings.Contains(t, "configur") ||
-		strings.Contains(t, "konfigurasi")
-	hasBackground := strings.Contains(t, "background") || strings.Contains(t, "latar belakang")
-	return hasCheck && hasBackground
-}
-
-// isAgentDiagnostic reports whether a whole turn's text is one of agy's
-// fatal fault banners rather than model output. agy prefixes these with
-// "⚠" and ends the turn with end_turn; the marker set is taken from the
-// agy binary's own diagnostic strings (1.5.x).
-func isAgentDiagnostic(text string) bool {
-	t := strings.TrimSpace(text)
-	if !strings.HasPrefix(t, "⚠") {
-		return false
-	}
-	for _, marker := range []string{
-		"failed to construct executor",
-		"plan model not specified",
-		"needs sign-in", "needs sign in", "needs setup",
-		"quota", "rate limit", "rate_limit",
-		"unauthorized", "invalid_grant", "authentication",
-		"permission denied", "403",
-	} {
-		if strings.Contains(strings.ToLower(t), marker) {
-			return true
-		}
-	}
-	return false
-}
-
-// isAgentDiagnosticPrefix reports whether buffered turn-leading text could
-// still become a fatal banner. Anything else means real model output has
-// started and streaming resumes unbuffered.
-func isAgentDiagnosticPrefix(buf string) bool {
-	t := strings.TrimSpace(buf)
-	if t == "" {
-		return true
-	}
-	if !strings.HasPrefix(t, "⚠") {
-		return strings.HasPrefix("⚠", t)
-	}
-	// A banner is a single short line; long or multi-line text is content.
-	if len(t) > 512 || strings.Contains(strings.Trim(buf, " \t\r\n"), "\n") {
-		return false
-	}
-	return true
 }
 
 // bridgeCalls returns the bridge's call channel, or nil when no bridge is
@@ -520,85 +492,10 @@ func classifyError(err error) error {
 		return fmt.Errorf("%w: %w", ErrAuth, err)
 	case strings.Contains(msg, "quota"), strings.Contains(msg, "429"), strings.Contains(msg, "rate_limit"):
 		return fmt.Errorf("%w: %w", ErrQuota, err)
-	case strings.Contains(msg, "403"), strings.Contains(msg, "policy"), strings.Contains(msg, "disabled"), strings.Contains(msg, "tos"):
+	case strings.Contains(msg, "403"), strings.Contains(msg, "policy"), strings.Contains(msg, "disabled"),
+		strings.Contains(msg, "tos"), strings.Contains(msg, "not have a valid license"):
 		return fmt.Errorf("%w: %w", ErrPolicy, err)
 	default:
 		return err
 	}
-}
-
-func resolveBinary(binary string) (string, error) {
-	if binary == "" {
-		binary = os.Getenv("AGY_PATH")
-	}
-	if binary != "" {
-		if _, err := os.Stat(binary); err == nil {
-			return binary, nil
-		}
-		return "", fmt.Errorf("%w: %s", ErrBinary, binary)
-	}
-	p, err := exec.LookPath("agy")
-	if err != nil {
-		return "", ErrBinary
-	}
-	return p, nil
-}
-
-func buildCommand(ctx context.Context, bin string, dir *AccountDir, opts TurnOptions) *exec.Cmd {
-	home := dir.Root
-	geminiDir := filepath.Join(home, ".gemini")
-	args := []string{
-		"acp",
-		"--gemini-dir", geminiDir,
-		"--app-data-dir", "antigravity-cli",
-	}
-	if strings.EqualFold(opts.PermissionMode, "accept-edits") || strings.EqualFold(opts.PermissionMode, "auto") ||
-		strings.EqualFold(opts.PermissionMode, "bypass") {
-		args = append(args, "--dangerously-skip-permissions")
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	env := os.Environ()
-	// Strip overridden isolation vars (including case-variant keys on Windows)
-	// plus ambient credentials before appending the account-scoped overrides.
-	for _, k := range []string{
-		"HOME", "USERPROFILE", "SSH_CONNECTION",
-		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-		"BROWSER", "AGY_CLI_DISABLE_AUTO_UPDATE",
-		"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "ANTIGRAVITY_APP_DATA_DIR",
-	} {
-		env = removeEnv(env, k)
-	}
-	// Force file-backed token storage and isolate all cross-contaminating vars.
-	env = append(env,
-		"HOME="+home,
-		"USERPROFILE="+home,
-		"SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22",
-		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
-		"XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
-		"XDG_STATE_HOME="+filepath.Join(home, ".local", "state"),
-		"BROWSER="+filepath.Join(os.TempDir(), "false"),
-		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
-	)
-	env = append(env, opts.ExtraEnv...)
-	cmd.Env = env
-
-	return cmd
-}
-
-func envKeyMatches(a, b string) bool {
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
-}
-
-func removeEnv(env []string, key string) []string {
-	out := env[:0]
-	for _, e := range env {
-		if k, _, ok := strings.Cut(e, "="); ok && envKeyMatches(k, key) {
-			continue
-		}
-		out = append(out, e)
-	}
-	return out
 }

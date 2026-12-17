@@ -4,6 +4,7 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,7 @@ type StreamState struct {
 	ThinkingBlockStarted bool
 	ThinkingBlockIndex   int
 	ToolCalls            map[int]ToolCallState
-	ToolArgBuffers       map[int]string
+	ToolArgBuffers       map[int]*strings.Builder
 	// DSMLBuffer accumulates response content that may contain DeepSeek DSML
 	// tool invocation blocks across stream chunks.
 	DSMLBuffer string
@@ -41,6 +42,12 @@ type StreamState struct {
 	// chunk, so the terminal is deferred until the usage is known (or the
 	// stream ends) — see TranslateOpenAIToClaudeStreamSession.
 	TerminalSent bool
+	// ToolsFlushed records that the tool_use blocks were already emitted (with
+	// their input_json_delta and content_block_stop) by the finish chunk.
+	// EnsureStreamClosed must not emit them a second time: a content_block_delta
+	// after content_block_stop is an event Claude Code rejects as a malformed
+	// stream.
+	ToolsFlushed bool
 	// PromptEstimate is the request-body token estimate popped from
 	// SeedStreamPromptEstimate when message_start went out. It is consulted
 	// by the terminal usage block only when the upstream never reported
@@ -68,7 +75,12 @@ type OpenAIUsage struct {
 	CacheCreation1hInputTokens int                      `json:"cache_creation_1h_input_tokens,omitempty"`
 	PromptTokensDetails        *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
 	CompletionTokensDetails    *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
-	PromptCacheIncluded        bool                     `json:"-"`
+	// CacheWriteTokens is the `cache_write_tokens` spelling several gateways use
+	// for the same count `cache_creation_input_tokens` carries. It is kept apart
+	// from the flat field so the precedence between the two stays explicit.
+	CacheWriteTokens    int                 `json:"cache_write_tokens,omitempty"`
+	InputTokensDetails  *InputTokensDetails `json:"input_tokens_details,omitempty"`
+	PromptCacheIncluded bool                `json:"-"`
 }
 
 // claudeCacheCreation is Anthropic's per-window split of a cache write.
@@ -89,8 +101,40 @@ func (cc *claudeCacheCreation) apply(u *OpenAIUsage) {
 	u.CacheCreation1hInputTokens = cc.Ephemeral1h
 }
 
+// InputTokensDetails carries the Responses-shaped input token detail, including
+// the cache-write counters a provider reports nested rather than flat.
+type InputTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+	// CacheCreationTokens is the nested `cache_creation_tokens` spelling of the
+	// cache write. Zero means "not reported here", never "reported as zero".
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	// CacheCreationInputTokens is the nested `cache_creation_input_tokens`
+	// spelling gateways built on new-api use.
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// CacheWriteTokens is the nested `cache_write_tokens` alias.
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	// CacheCreationInPrompt records whether the write is already inside the
+	// prompt total. Nil means the provider stated no inclusion contract.
+	CacheCreationInPrompt *bool `json:"cache_creation_in_prompt,omitempty"`
+	// CacheCreation5mInputTokens and CacheCreation1hInputTokens carry the
+	// per-window split beside the nested total.
+	CacheCreation5mInputTokens int `json:"cache_creation_5m_input_tokens,omitempty"`
+	CacheCreation1hInputTokens int `json:"cache_creation_1h_input_tokens,omitempty"`
+}
+
 type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens"`
+	// CacheCreationTokens is the nested `cache_creation_tokens` spelling of the
+	// cache write, as chat-shaped upstreams report it.
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	// CacheCreationInputTokens is the nested `cache_creation_input_tokens`
+	// spelling gateways built on new-api use.
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	// CacheWriteTokens is the nested `cache_write_tokens` alias.
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	// CacheCreationInPrompt records whether the write is already inside the
+	// prompt total. Nil means the provider stated no inclusion contract.
+	CacheCreationInPrompt *bool `json:"cache_creation_in_prompt,omitempty"`
 }
 
 func (u *OpenAIUsage) GetCachedTokens() int {
@@ -192,7 +236,7 @@ func (d OpenAIReasoningDetail) MarshalJSON() ([]byte, error) {
 // OpenAIDelta holds the per-chunk delta in an OpenAI stream.
 type OpenAIDelta struct {
 	Role             string                  `json:"role"`
-	Content          string                  `json:"content"`
+	Content          any                     `json:"content"`
 	ReasoningContent string                  `json:"reasoning_content"`
 	ReasonResult     string                  `json:"reason_result"`
 	Reasoning        string                  `json:"reasoning"`
@@ -216,8 +260,9 @@ type OpenAIFunctionStream struct {
 
 // Claude System Prompt block
 type ClaudeSystemBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type         string         `json:"type"`
+	Text         string         `json:"text"`
+	CacheControl jsontext.Value `json:"cache_control,omitempty"`
 }
 
 // ClaudeContentBlock represents one content block in a Claude message.
@@ -231,6 +276,11 @@ type ClaudeContentBlock struct {
 	Input     jsontext.Value     `json:"input,omitempty"`
 	ToolUseID string             `json:"tool_use_id,omitempty"`
 	Content   jsontext.Value     `json:"content,omitempty"`
+	// CacheControl is Anthropic's per-block prompt-cache breakpoint. The
+	// Claude→OpenAI converter carries it through only for the OpenRouter
+	// Anthropic lane, where the marker must reach the filter so the breakpoints
+	// survive to the Anthropic-backed model (upstream OmniRoute #19755 parity).
+	CacheControl jsontext.Value `json:"cache_control,omitempty"`
 }
 
 // ClaudeImageSource holds base64 image data.
@@ -257,6 +307,10 @@ type ClaudeTool struct {
 	// from an explicit false, which is a real client instruction. A non-boolean
 	// value is dropped rather than fatal — see UnmarshalStrict.
 	Strict *bool `json:"strict,omitempty"`
+	// CacheControl is Anthropic's per-tool prompt-cache breakpoint, preserved
+	// for the OpenRouter Anthropic lane alongside the content-block markers
+	// (upstream OmniRoute #19755 parity).
+	CacheControl jsontext.Value `json:"cache_control,omitempty"`
 }
 
 // UnmarshalStrict decodes a tool strict flag, reporting whether one was
@@ -274,10 +328,11 @@ func UnmarshalStrict(data []byte) (*bool, error) {
 // claudeToolJSON mirrors ClaudeTool with the strict field left raw, so a
 // non-boolean value can be dropped instead of aborting the decode.
 type claudeToolJSON struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	InputSchema jsontext.Value `json:"input_schema,omitempty"`
-	Strict      jsontext.Value `json:"strict,omitempty"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description,omitempty"`
+	InputSchema  jsontext.Value `json:"input_schema,omitempty"`
+	Strict       jsontext.Value `json:"strict,omitempty"`
+	CacheControl jsontext.Value `json:"cache_control,omitempty"`
 }
 
 // UnmarshalJSON decodes a Claude tool, dropping a non-boolean strict.
@@ -287,6 +342,7 @@ func (t *ClaudeTool) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	t.Name, t.Description, t.InputSchema = raw.Name, raw.Description, raw.InputSchema
+	t.CacheControl = raw.CacheControl
 	if len(raw.Strict) > 0 {
 		strict, err := UnmarshalStrict(raw.Strict)
 		if err != nil {
@@ -319,12 +375,20 @@ type ClaudeOutputConfig struct {
 }
 
 // ClaudeRequest is the full Claude /v1/messages request body.
+//
+// The three optional controls a Claude client may send in any JSON type are
+// held as raw values and validated on conversion: a string-encoded
+// "max_tokens": "4096" used to fail the unmarshal of the whole body, and 0 or
+// a negative budget used to reach the upstream (CLIProxyAPI 36c837c6 #8214
+// prior art — not decolua parity).
 type ClaudeRequest struct {
 	Model        string              `json:"model"`
 	Messages     []ClaudeMessage     `json:"messages"`
 	System       jsontext.Value      `json:"system,omitempty"`
 	Temperature  *float64            `json:"temperature,omitempty"`
-	MaxTokens    *int                `json:"max_tokens,omitempty"`
+	MaxTokens    jsontext.Value      `json:"max_tokens,omitempty"`
+	TopP         jsontext.Value      `json:"top_p,omitempty"`
+	StopSequence jsontext.Value      `json:"stop_sequences,omitempty"`
 	Thinking     *ClaudeThinking     `json:"thinking,omitempty"`
 	OutputConfig *ClaudeOutputConfig `json:"output_config,omitempty"`
 	Tools        []ClaudeTool        `json:"tools,omitempty"`
@@ -343,9 +407,12 @@ type OpenAIRequest struct {
 	ToolChoice          any             `json:"tool_choice,omitempty"`
 	// ParallelToolCalls carries OpenAI's single-tool-call policy. Pointer so an
 	// absent field stays absent while an explicit false still serialises.
-	ParallelToolCalls *bool  `json:"parallel_tool_calls,omitempty"`
-	ReasoningEffort   string `json:"reasoning_effort,omitempty"`
-	Stream            bool   `json:"stream,omitempty"`
+	ParallelToolCalls *bool    `json:"parallel_tool_calls,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	// Stop is OpenAI's string-or-array stop field, so it stays untyped.
+	Stop            any    `json:"stop,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Stream          bool   `json:"stream,omitempty"`
 }
 
 // OpenAIMessage is a single message in OpenAI format.
@@ -363,6 +430,11 @@ type OpenAIContentBlock struct {
 	Text     string          `json:"text,omitempty"`
 	ImageUrl *OpenAIImageUrl `json:"image_url,omitempty"`
 	File     *OpenAIFile     `json:"file,omitempty"`
+	// CacheControl is Anthropic's per-block prompt-cache breakpoint. The
+	// Claude→OpenAI converter carries it through only for the OpenRouter
+	// Anthropic lane so the marker survives the filter; every other lane
+	// strips it (upstream OmniRoute #19755 parity).
+	CacheControl jsontext.Value `json:"cache_control,omitempty"`
 }
 
 // OpenAIFile holds inline file/document data (e.g. data:application/pdf;base64,...).
@@ -392,6 +464,9 @@ type OpenAIFunctionCall struct {
 type OpenAITool struct {
 	Type     string         `json:"type"`
 	Function OpenAIFunction `json:"function"`
+	// CacheControl is Anthropic's per-tool prompt-cache breakpoint, preserved
+	// for the OpenRouter Anthropic lane (upstream OmniRoute #19755 parity).
+	CacheControl jsontext.Value `json:"cache_control,omitempty"`
 }
 
 // OpenAIFunction holds the function definition for an OpenAI tool.

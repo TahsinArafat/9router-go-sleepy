@@ -132,7 +132,7 @@ func InjectSystemPrompt(body []byte, prompt string) ([]byte, bool) {
 
 	// OpenAI Responses API: top-level instructions string field
 	if instructions, ok := req["instructions"].(string); ok {
-		if strings.Contains(instructions, prompt) {
+		if hasPrompt(instructions, prompt) {
 			return body, false
 		}
 		if instructions != "" {
@@ -140,24 +140,55 @@ func InjectSystemPrompt(body []byte, prompt string) ([]byte, bool) {
 		} else {
 			req["instructions"] = prompt
 		}
-		out, _ := json.Marshal(req, json.Deterministic(true))
-		return out, true
+		if out, ok := marshalBody(req); ok {
+			return out, true
+		}
+		return body, false
 	}
 
-	// messages[] and input[] are different wire contracts, so they get
-	// different injectors. Treating input[] as messages[] writes a Chat
-	// system turn into a Responses conversation, and the Codex backend
+	// Dispatch by wire shape in upstream's order (open-sse/rtk/systemInject.js
+	// injectSystemPrompt): instructions > messages[] (Chat) > input[]
+	// (Responses). messages[] and input[] are different wire contracts, so
+	// they get different injectors. Treating input[] as messages[] writes a
+	// Chat system turn into a Responses conversation, and the Codex backend
 	// answers `400 Unknown parameter: 'input[0].content'` — a Chat turn's
 	// content is a string where the item schema wants a block array.
-	if arr := toMessageArray(req["input"]); arr != nil {
-		return injectResponsesSystemPrompt(req, arr, prompt)
+	arr := toMessageArray(req["messages"])
+	if arr != nil {
+		if out, ok := injectChatSystemPrompt(req, arr, prompt); ok {
+			return out, true
+		}
+		return body, false
 	}
 
-	arr := toMessageArray(req["messages"])
+	arr = toMessageArray(req["input"])
 	if arr == nil {
 		return body, false
 	}
-	return injectChatSystemPrompt(req, arr, prompt)
+	if out, ok := injectResponsesSystemPrompt(req, arr, prompt); ok {
+		return out, true
+	}
+	return body, false
+}
+
+// hasPrompt reports whether prompt is already present as its own
+// "\n\n"-delimited segment of haystack (or is the whole string). Upstream
+// hasPrompt (open-sse/rtk/systemInject.js) made idempotency exact: a substring
+// occurrence inside unrelated text is NOT the prompt, and skipping the
+// injection for one silently drops the persona the operator enabled.
+func hasPrompt(haystack, prompt string) bool {
+	if haystack == "" || prompt == "" {
+		return false
+	}
+	if haystack == prompt {
+		return true
+	}
+	for _, seg := range strings.Split(haystack, "\n\n") {
+		if seg == prompt {
+			return true
+		}
+	}
+	return false
 }
 
 // injectChatSystemPrompt appends the prompt to the first system/developer turn
@@ -186,7 +217,7 @@ func injectChatSystemPrompt(req map[string]any, arr []any, prompt string) ([]byt
 		}
 		switch content := msg["content"].(type) {
 		case string:
-			if strings.Contains(content, prompt) {
+			if hasPrompt(content, prompt) {
 				return nil, false
 			}
 			if content != "" {
@@ -205,28 +236,28 @@ func injectChatSystemPrompt(req map[string]any, arr []any, prompt string) ([]byt
 		clone[i] = msg
 
 		req["messages"] = clone
-		out, _ := json.Marshal(req, json.Deterministic(true))
-		return out, true
+		return marshalBody(req)
 	}
 
 	// No system message: insert at position 0
 	newMsg := map[string]any{"role": "system", "content": prompt}
 	req["messages"] = append([]any{newMsg}, clone...)
-	out, _ := json.Marshal(req, json.Deterministic(true))
-	return out, true
+	return marshalBody(req)
 }
 
 // chatBlocksCarry reports whether a Chat content block array already holds the
-// prompt, either as a text block or as the whole of a string element.
+// prompt, either as a text block or as the whole of a string element. The
+// prompt counts only as its own segment of a block's text (upstream
+// containsPromptInMessages -> hasPrompt), never as a substring.
 func chatBlocksCarry(blocks []any, prompt string) bool {
 	for _, block := range blocks {
 		switch b := block.(type) {
 		case string:
-			if strings.Contains(b, prompt) {
+			if hasPrompt(b, prompt) {
 				return true
 			}
 		case map[string]any:
-			if t, ok := b["text"].(string); ok && strings.Contains(t, prompt) {
+			if t, ok := b["text"].(string); ok && hasPrompt(t, prompt) {
 				return true
 			}
 		}
@@ -258,13 +289,11 @@ func injectResponsesSystemPrompt(req map[string]any, arr []any, prompt string) (
 		clone[i] = appendResponsesPrompt(itemMap, prompt)
 
 		req["input"] = clone
-		out, _ := json.Marshal(req, json.Deterministic(true))
-		return out, true
+		return marshalBody(req)
 	}
 
 	req["input"] = append([]any{newResponsesSystemItem(prompt)}, clone...)
-	out, _ := json.Marshal(req, json.Deterministic(true))
-	return out, true
+	return marshalBody(req)
 }
 
 // newResponsesSystemItem builds the system turn used when the conversation
@@ -289,7 +318,7 @@ func responsesItemType(item map[string]any) string {
 // the prompt, whether it is a plain string or a block array.
 func responsesContentHasPrompt(content any, prompt string) bool {
 	if s, ok := content.(string); ok {
-		return strings.Contains(s, prompt)
+		return hasPrompt(s, prompt)
 	}
 	blocks, ok := content.([]any)
 	if !ok {
@@ -300,7 +329,7 @@ func responsesContentHasPrompt(content any, prompt string) bool {
 		if !ok {
 			continue
 		}
-		if text, ok := bMap["text"].(string); ok && strings.Contains(text, prompt) {
+		if text, ok := bMap["text"].(string); ok && hasPrompt(text, prompt) {
 			return true
 		}
 	}
@@ -326,6 +355,10 @@ func appendResponsesPrompt(item map[string]any, prompt string) map[string]any {
 	return item
 }
 
+// claudeCodeIdentityPrefix opens every Claude Code identity line, in both the
+// CLI and the Agent SDK spelling.
+const claudeCodeIdentityPrefix = "You are Claude Code"
+
 // InjectSystemPromptClaude adds a system prompt to a Claude Messages-format
 // request body. The Anthropic API forbids role:"system" inside messages[];
 // the system prompt must be the top-level "system" field (string or text
@@ -339,7 +372,7 @@ func InjectSystemPromptClaude(body []byte, prompt string) ([]byte, bool) {
 
 	switch sys := req["system"].(type) {
 	case string:
-		if strings.Contains(sys, prompt) {
+		if hasPrompt(sys, prompt) {
 			return body, false
 		}
 		if sys != "" {
@@ -357,7 +390,7 @@ func InjectSystemPromptClaude(body []byte, prompt string) ([]byte, bool) {
 			if !ok {
 				continue
 			}
-			if t, ok := bMap["text"].(string); ok && strings.Contains(t, prompt) {
+			if t, ok := bMap["text"].(string); ok && hasPrompt(t, prompt) {
 				return body, false
 			}
 			if bMap["cache_control"] != nil {
@@ -365,15 +398,25 @@ func InjectSystemPromptClaude(body []byte, prompt string) ([]byte, bool) {
 			}
 		}
 		newBlock := map[string]any{"type": "text", "text": prompt}
-		if lastCacheIdx >= 0 {
-			res := make([]any, 0, len(sys)+1)
-			res = append(res, sys[:lastCacheIdx]...)
-			res = append(res, newBlock)
-			res = append(res, sys[lastCacheIdx:]...)
-			req["system"] = res
-		} else {
-			req["system"] = append(sys, newBlock)
+		insertAt := lastCacheIdx
+		if insertAt < 0 {
+			insertAt = len(sys)
 		}
+		// OAuth-backed Anthropic nodes answer a bare 429 unless system[0] is
+		// the Claude Code identity line, so never splice above an identity
+		// block sitting at the insertion index (upstream 2328ec94).
+		if insertAt < len(sys) {
+			if b, ok := sys[insertAt].(map[string]any); ok {
+				if text, ok := b["text"].(string); ok && strings.HasPrefix(text, claudeCodeIdentityPrefix) {
+					insertAt++
+				}
+			}
+		}
+		res := make([]any, 0, len(sys)+1)
+		res = append(res, sys[:insertAt]...)
+		res = append(res, newBlock)
+		res = append(res, sys[insertAt:]...)
+		req["system"] = res
 	case nil:
 		req["system"] = prompt
 	default:

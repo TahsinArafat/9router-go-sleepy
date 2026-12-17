@@ -23,8 +23,17 @@ import (
 
 // maxAPIKeyNameLen bounds the operator-facing key name. The name is echoed in
 // every /api/keys response and rendered in the dashboard list, so a pasted
-// megabyte would ride along on each call.
-const maxAPIKeyNameLen = 200
+// megabyte would ride along on each call. The bound matches the upstream
+// dashboard (issue #2626): the name and note are one editable pair, and a
+// client that enforces a stricter bound than the server rejects would be
+// dead weight either side of the wire.
+const maxAPIKeyNameLen = 100
+
+// maxAPIKeyNoteLen bounds the operator-facing note the same way (issues #2318
+// and #2626). Aligned with maxAPIKeyNameLen and upstream's 500: the note is
+// read off the same list and edit dialog as the name, so the two bounds are
+// one contract rather than two numbers to remember.
+const maxAPIKeyNoteLen = 500
 
 // HandleUpdateApiKey handles PUT /api/keys/{id}, a partial update: an omitted
 // field is left as stored rather than reset.
@@ -48,6 +57,8 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 	var req struct {
 		RateLimitRPM         *int `json:"rateLimitRpm"`
 		RateLimitTPM         *int `json:"rateLimitTpm"`
+		RateLimitRPH         *int `json:"rateLimitRph"`
+		RateLimitRPD         *int `json:"rateLimitRpd"`
 		RateLimitConcurrency *int `json:"rateLimitConcurrency"`
 		TokenQuota           *int `json:"tokenQuota"`
 		QueueTimeoutMs       *int `json:"queueTimeoutMs"`
@@ -75,6 +86,10 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 		// which is what the dashboard's edit dialog sends when the operator
 		// blanks the field.
 		Name *string `json:"name"`
+		// Operator-facing free-text note on the key (issue #2318). Pointer so an
+		// omitted field leaves the stored note alone; an empty string is a
+		// deliberate "clear the note".
+		Note *string `json:"note"`
 		// Model access, in the shape the Node dashboard sends: an object, not
 		// the flat `models` list. Omitted leaves the stored allowlist alone;
 		// present is validated and written whole (see apikeys_access.go).
@@ -108,6 +123,16 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 	tpm, err := mergeLimit(req.RateLimitTPM, existing.RateLimitTPM)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "rateLimitTpm: "+err.Error())
+		return
+	}
+	rph, err := mergeLimit(req.RateLimitRPH, existing.RateLimitRPH)
+	if err != nil {
+		handlerutil.WriteJSONError(w, http.StatusBadRequest, "rateLimitRph: "+err.Error())
+		return
+	}
+	rpd, err := mergeLimit(req.RateLimitRPD, existing.RateLimitRPD)
+	if err != nil {
+		handlerutil.WriteJSONError(w, http.StatusBadRequest, "rateLimitRpd: "+err.Error())
 		return
 	}
 	conc, err := mergeLimit(req.RateLimitConcurrency, existing.RateLimitConcurrency)
@@ -205,6 +230,16 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	note := ""
+	if req.Note != nil {
+		// Same bound as the name: the note rides along on every /api/keys
+		// listing (issue #2318).
+		note = strings.TrimSpace(*req.Note)
+		if len(note) > maxAPIKeyNoteLen {
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, "note is too long")
+			return
+		}
+	}
 	// F-3 plan assignment. An unknown plan is refused rather than stored: a
 	// dangling id would silently resolve to "no plan", so the key would keep
 	// its old limits while the dashboard showed it on a template.
@@ -230,7 +265,7 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 		}
 		accessPatterns = patterns
 	}
-	if err := h.Repo.SetApiKeyRateLimit(id, rpm, tpm, conc); err != nil {
+	if err := h.Repo.SetApiKeyRateWindows(id, rpm, tpm, rph, rpd, conc); err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -274,6 +309,12 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
+	if req.Note != nil {
+		if err := h.Repo.SetApiKeyNote(id, note); err != nil {
+			handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if req.PlanID != nil {
 		if err := h.Repo.SetApiKeyPlan(id, planID); err != nil {
 			handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
@@ -300,6 +341,7 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 		"planId": planID,
 		"limits": map[string]int{
 			"rpm": rpm, "tpm": tpm, "concurrency": conc,
+			"rph": rph, "rpd": rpd,
 			"tokenQuota": quota, "queueTimeoutMs": queueMs, "contextLimit": contextLimit,
 		},
 	})

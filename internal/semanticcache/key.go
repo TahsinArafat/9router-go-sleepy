@@ -13,7 +13,11 @@ import (
 
 // BuildCacheKey generates a deterministic, collision-resistant cache key
 // incorporating tenant/session isolation, model, prompt text, tools, and temperature.
-func BuildCacheKey(sessionID string, req *translator.OpenAIRequest) string {
+// steer is the request-level provider-routing steer: two requests that differ
+// only in it may be served by different providers, so one key would answer a
+// client from the provider it excluded. An empty steer adds nothing, keeping
+// every pre-steer key byte-identical.
+func BuildCacheKey(sessionID string, req *translator.OpenAIRequest, steer []byte) string {
 	if req == nil {
 		return ""
 	}
@@ -36,6 +40,27 @@ func BuildCacheKey(sessionID string, req *translator.OpenAIRequest) string {
 	for _, m := range req.Messages {
 		h.Write([]byte(m.Role))
 		h.Write([]byte(":"))
+		// Message-level metadata is part of the conversation: an assistant
+		// turn with different reasoning, tool calls, or tool-result id is a
+		// different request, and must not be answered with the cached body of
+		// its twin.
+		if m.ReasoningContent != "" {
+			h.Write([]byte("reasoning:"))
+			h.Write([]byte(m.ReasoningContent))
+			h.Write([]byte("\n"))
+		}
+		if m.ToolCallID != "" {
+			h.Write([]byte("tool_call_id:"))
+			h.Write([]byte(m.ToolCallID))
+			h.Write([]byte("\n"))
+		}
+		if len(m.ToolCalls) > 0 {
+			if tcb, err := fastjson.Marshal(m.ToolCalls); err == nil {
+				h.Write([]byte("tool_calls:"))
+				h.Write(tcb)
+				h.Write([]byte("\n"))
+			}
+		}
 		switch v := m.Content.(type) {
 		case string:
 			h.Write([]byte(v))
@@ -80,6 +105,19 @@ func BuildCacheKey(sessionID string, req *translator.OpenAIRequest) string {
 	if req.Temperature != nil {
 		h.Write([]byte(fmt.Sprintf("temp:%.4f\n", *req.Temperature)))
 	}
+	if req.TopP != nil {
+		_, _ = fmt.Fprintf(h, "top_p:%.4f\n", *req.TopP)
+	}
+	// Stop is the string-or-list OpenAI stop field. Fold its canonical JSON
+	// so `stop:"END"` and `stop:["END","STOP"]` are different keys, the same
+	// way tools and tool_choice already are.
+	if req.Stop != nil {
+		if sb, err := fastjson.Marshal(req.Stop); err == nil {
+			h.Write([]byte("stop:"))
+			h.Write(sb)
+			h.Write([]byte("\n"))
+		}
+	}
 
 	// Parameters that shape the completion. Any of these can change the answer
 	// while leaving the prompt byte-identical, so a key that omits them serves
@@ -93,6 +131,14 @@ func BuildCacheKey(sessionID string, req *translator.OpenAIRequest) string {
 	if req.ReasoningEffort != "" {
 		h.Write([]byte("reasoning_effort:"))
 		h.Write([]byte(req.ReasoningEffort))
+		h.Write([]byte("\n"))
+	}
+
+	// Provider-routing steer (see the doc comment): folded in last, only
+	// when present, so a steer-less request keeps its historical key.
+	if len(steer) > 0 {
+		h.Write([]byte("steer:"))
+		h.Write(steer)
 		h.Write([]byte("\n"))
 	}
 

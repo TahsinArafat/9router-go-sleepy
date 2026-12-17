@@ -295,7 +295,7 @@ func (h *MediaHandler) tryAntigravitySearchConn(w http.ResponseWriter, r *http.R
 	if err != nil {
 		return &searchUpstreamError{Status: http.StatusBadGateway, Message: fmt.Sprintf("antigravity search upstream request: %v", err), Retryable: r.Context().Err() == nil}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -308,16 +308,15 @@ func (h *MediaHandler) tryAntigravitySearchConn(w http.ResponseWriter, r *http.R
 		// a request bug. Exclude it from rotation and try the next account.
 		backoff := 0
 		if h.Repo != nil {
-			backoff = h.Repo.GetConnectionBackoffLevel(conn.ID)
+			backoff = h.Repo.GetConnectionBackoffLevel(r.Context(), conn.ID)
 		}
 		classification := providers.ClassifyError(resp.StatusCode, errText, backoff, respBody)
 		if classification.ShouldFallback && h.Repo != nil && !handlerutil.IsProbeContext(r.Context()) {
-			lockModel := translator.NormalizeAntigravityModel(model)
+			// Upstream parity (ec669280): the lock is scoped to the search
+			// lane. Locking the seat's model instead parks gemini-2.5-flash
+			// on the connection, which takes antigravity chat offline.
 			cooldownSec := max(classification.CooldownMs/1000, 1)
-			_ = h.Repo.LockConnectionModel(conn.ID, lockModel, cooldownSec, classification.NewBackoffLevel)
-			if lockModel != model {
-				_ = h.Repo.LockConnectionModel(conn.ID, model, cooldownSec, classification.NewBackoffLevel)
-			}
+			_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, searchLockModel("antigravity"), cooldownSec, classification.NewBackoffLevel)
 			log.Warn("search", "antigravity account locked, trying next", "conn", conn.ID[:min(8, len(conn.ID))], "status", resp.StatusCode, "cooldown_s", cooldownSec)
 		}
 		return &searchUpstreamError{Status: resp.StatusCode, Message: fmt.Sprintf("antigravity search upstream returned %d: %s", resp.StatusCode, errText), Retryable: classification.ShouldFallback}
@@ -505,8 +504,10 @@ func (h *MediaHandler) tryAntigravitySearchConn(w http.ResponseWriter, r *http.R
 		// Probes read production state; they never clear it (see
 		// tts_forward.go for the same reasoning on the failure path).
 		if !handlerutil.IsProbeContext(r.Context()) {
-			_ = h.Repo.UnlockConnectionModel(conn.ID, model)
-			_ = h.Repo.UnlockConnectionModel(conn.ID, translator.NormalizeAntigravityModel(model))
+			// The search-scoped lock, not the chat model: a served search
+			// proves the connection usable for search, and must not clear a
+			// chat-scoped cooldown another lane wrote.
+			_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, searchLockModel("antigravity"))
 		}
 	}
 	log.Info("request", "POST /v1/search", "provider", "antigravity", "model", model, "query", query, "results", len(results), "conn", conn.ID[:min(8, len(conn.ID))], "tokens", tokens)

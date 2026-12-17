@@ -1,6 +1,8 @@
 package chat
 
 import (
+	"context"
+
 	"time"
 
 	"9router/proxy/internal/db"
@@ -45,9 +47,9 @@ func comboBudgetKey(comboName string) string {
 // comboBudgetExhausted reports whether the combo has already spent its call
 // ceiling inside the current window, and prunes expired windows as a side
 // effect of the same lock.
-func (h *ChatHandler) comboBudgetExhausted(comboName string) bool {
-	settings, err := h.Repo.GetSettings()
-	if err != nil || settings == nil {
+func (h *ChatHandler) comboBudgetExhausted(ctx context.Context, comboName string) bool {
+	settings := h.settingsForRequest(ctx)
+	if settings == nil {
 		return false
 	}
 	cfg, ok := settings.ComboStrategies[comboName]
@@ -80,9 +82,9 @@ func (h *ChatHandler) comboBudgetExhausted(comboName string) bool {
 // requests rather than offered ones. A request that every member refused
 // still consumed the operator's budget intent, so it is charged here too —
 // the caller records on the path that already knows a dispatch happened.
-func (h *ChatHandler) recordComboBudgetCall(comboName string) {
-	settings, err := h.Repo.GetSettings()
-	if err != nil || settings == nil {
+func (h *ChatHandler) recordComboBudgetCall(ctx context.Context, comboName string) {
+	settings := h.settingsForRequest(ctx)
+	if settings == nil {
 		return
 	}
 	cfg, ok := settings.ComboStrategies[comboName]
@@ -163,10 +165,10 @@ type comboBudgetCounter struct {
 // resolveModelEntry as well: it expands the nested combo and returns its first
 // concrete model, which is what the client's own request for that name would
 // have produced.
-func (h *ChatHandler) singleModelFromCombo(info *ModelInfo, augmented []string) *ModelInfo {
+func (h *ChatHandler) singleModelFromCombo(ctx context.Context, info *ModelInfo, augmented []string) *ModelInfo {
 	out := &ModelInfo{ComboModels: nil, Strategy: "", StickyLimit: 0, JudgeModel: ""}
 	if len(augmented) > 0 {
-		if resolved := h.resolveModelEntry(augmented[0]); resolved != nil {
+		if resolved := h.resolveModelEntry(ctx, augmented[0]); resolved != nil {
 			out.Provider = resolved.Provider
 			out.Model = resolved.Model
 			out.ConnectionID = resolved.ConnectionID

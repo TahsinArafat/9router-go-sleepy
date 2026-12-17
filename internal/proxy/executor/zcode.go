@@ -64,7 +64,10 @@ func zcodeIdentityError() error {
 }
 
 const (
-	zcodeAppVersion       = "3.16.3"
+	// The plan gateway silently acknowledges model requests that carry a
+	// pinned x-zcode-app-version; an unrecognised value dispatches normally.
+	// Verified live 2026-11-28.
+	zcodeAppVersion       = "unknown"
 	zcodeReleaseChannel   = "production"
 	zcodeSessionPrefix    = "session_"
 	zcodeDefaultMaxTokens = 8192
@@ -100,7 +103,7 @@ func zcodeSDKUserAgent() string {
 	if ua := zcodeIdentityValues().SDKUserAgent; ua != "" {
 		return ua
 	}
-	return "ZCode/" + zcodeAppVer() + " runtime/go"
+	return "ZCode/" + zcodeAppVer()
 }
 
 func zcodeRandomHex(n int) string {
@@ -373,12 +376,27 @@ func ForwardZcode(w http.ResponseWriter, req *Request) error {
 
 	// The plan gateway reports drain conditions (1005 "exceed quota limit",
 	// 1113 grant spent, 3012 identity gate) as a JSON envelope with HTTP 200.
-	// Handing that to the Claude translator turns a rotate-worthy fault into a
-	// generic "no completion" 502, so surface it as an upstream error first.
-	if envBody, code, ok := zcodeEnvelopeError(resp); ok {
-		return &proxy.UpstreamError{StatusCode: code, Body: envBody, Header: resp.Header}
-	} else if envBody != nil {
-		resp.Body = io.NopCloser(bytes.NewReader(envBody))
+	// It also answers a request it decided not to dispatch with a bare ACK
+	// ("code":0 and a log id, but no message). Handing either to the Claude
+	// translator turns a rotate-worthy fault into a generic "no completion"
+	// 502, so surface both as upstream errors first.
+	//
+	// But the envelope check reads the whole body, and on an SSE reply that
+	// means buffering the entire turn before the first frame reaches the
+	// client — TTFT collapses into total latency. An event-stream response
+	// cannot carry the JSON envelope, so skip the pre-read there and let the
+	// stream flow; a mislabelled stream still streams frame by frame through
+	// the Claude handler, and a bare ACK stays JSON and keeps the check.
+	if !isEventStreamResponse(resp.Header) {
+		if envBody, code, ok := zcodeEnvelopeError(resp); ok {
+			body := envBody
+			if code == http.StatusBadGateway && zcodeIsBareAck(envBody) {
+				body = zcodeAckErrorBody(envBody)
+			}
+			return &proxy.UpstreamError{StatusCode: code, Body: body, Header: resp.Header}
+		} else if envBody != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(envBody))
+		}
 	}
 
 	forwardUpstreamResponseHeaders(w, resp.Header)
@@ -434,12 +452,6 @@ func (e *zcodeNoJWTError) Error() string {
 	return "no ZCode plan JWT available — add a zcode connection via the dashboard (Login button) or set ZCODE_PLAN_JWT"
 }
 
-// zcodeConcurrencyRetries bounds the in-place retries for the gateway's
-// model-concurrency answer (3009). The standalone bridge treats that code as
-// transient: another account cannot help, because the slot is per model, and
-// switching connections only burns the fallback chain.
-const zcodeConcurrencyRetries = 3
-
 // zcodePostWithRetry sends the shaped request, retrying 3009 in place with a
 // short backoff. Any other status is returned untouched so the caller's
 // account rotation and error classification keep working.
@@ -478,62 +490,4 @@ func zcodePostWithRetry(req *Request, jwt string, body []byte, sessionID, reques
 		}
 	}
 	return lastResp, nil
-}
-
-// zcodeIsConcurrencyEnvelope reports whether a 429 body carries the gateway's
-// model-concurrency code (3009). 3008 (user concurrency) is account-wide: the
-// desktop client holds the slot, so the same connection cannot answer and the
-// caller has to rotate instead of waiting.
-func zcodeIsConcurrencyEnvelope(body []byte) bool {
-	var env struct {
-		Code float64 `json:"code"`
-	}
-	if json.Unmarshal(body, &env) != nil {
-		return false
-	}
-	return env.Code == 3009
-}
-
-// zcodeEnvelopeError inspects a 200 response for the gateway's business-error
-// envelope ({code,msg,logid}) and maps it onto the HTTP status the rest of the
-// pipeline classifies: a drained grant or a rejected identity is a credential
-// fault (429/403 → rotate + cooldown), not a successful empty completion.
-//
-// Returns the buffered body (so a non-error response can be replayed), the
-// status to report, and whether an error was found.
-func zcodeEnvelopeError(resp *http.Response) ([]byte, int, bool) {
-	if resp == nil {
-		return nil, 0, false
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return body, resp.StatusCode, resp.StatusCode >= 400
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, resp.StatusCode, false
-	}
-	var env struct {
-		Code float64 `json:"code"`
-		Msg  string  `json:"msg"`
-	}
-	if json.Unmarshal(body, &env) != nil || env.Code == 0 {
-		return body, resp.StatusCode, false
-	}
-	status := http.StatusForbidden
-	switch env.Code {
-	case 1005, 1113: // quota / grant spent
-		status = http.StatusTooManyRequests
-	case 3009: // model concurrency: another request holds the model slot
-		status = http.StatusTooManyRequests
-	case 3008: // account concurrency: the desktop client holds the slot
-		status = http.StatusTooManyRequests
-	case 3012:
-		// Identity gate. Reported as 403 rather than the 405 the gateway
-		// actually sends: 403 is already account-scoped in RetryableStatusCodes,
-		// so the connection cools down and rotation moves on without teaching
-		// every other provider that 405 can mean a credential fault.
-		status = http.StatusForbidden
-	}
-	return body, status, true
 }

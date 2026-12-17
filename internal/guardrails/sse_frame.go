@@ -104,6 +104,8 @@ func decodePayload(payload []byte) (map[string]any, bool) {
 	return decoded, true
 }
 
+var anthropicDeltaKeys = [...]string{"text", "thinking", "partial_json"}
+
 // payloadText returns, in document order, the strings a policy judges: the
 // delta content on an OpenAI or Responses chunk, or the text delta on an
 // Anthropic one.
@@ -132,8 +134,15 @@ func payloadText(payload map[string]any) []string {
 			out = append(out, text)
 		}
 	}
-	if text, ok := payload["delta"].(string); ok {
-		out = append(out, text)
+	switch d := payload["delta"].(type) {
+	case string:
+		out = append(out, d)
+	case map[string]any:
+		for _, k := range anthropicDeltaKeys {
+			if text, ok := d[k].(string); ok {
+				out = append(out, text)
+			}
+		}
 	}
 	return out
 }
@@ -171,8 +180,15 @@ func setPayloadText(payload map[string]any, values []string) {
 			block["text"] = next()
 		}
 	}
-	if _, ok := payload["delta"].(string); ok {
+	switch d := payload["delta"].(type) {
+	case string:
 		payload["delta"] = next()
+	case map[string]any:
+		for _, k := range anthropicDeltaKeys {
+			if _, ok := d[k].(string); ok {
+				d[k] = next()
+			}
+		}
 	}
 }
 
@@ -208,11 +224,17 @@ func remap(original, masked string, spans []int) []string {
 	tail := original[len(original)-suffix:]
 
 	out := make([]string, len(spans))
+	// The replacement belongs to one frame. A boundary is not a frame: an
+	// adjacent pair would both satisfy `pos <= prefix <= end` and emit it twice.
+	replacementFrame := -1
 	pos := 0
 	for i, size := range spans {
 		// Clamp: a frame whose text is empty must not advance the cursor past
 		// the text, or the slice below runs off the end of the string.
 		end := min(pos+max(size, 0), len(original))
+		if replacementFrame == -1 && end > prefix {
+			replacementFrame = i
+		}
 		if end < pos {
 			end = pos
 		}
@@ -221,7 +243,7 @@ func remap(original, masked string, spans []int) []string {
 		b.WriteString(original[pos:clamp(prefix, pos, end)])
 		// The replacement lands whole in the frame the change begins in, so a
 		// redacted value is never split across two deltas.
-		if pos <= prefix && prefix <= end {
+		if i == replacementFrame {
 			b.WriteString(replacement)
 		}
 		// Text after the change is unchanged in both strings, so it maps one
@@ -233,6 +255,10 @@ func remap(original, masked string, spans []int) []string {
 		}
 		out[i] = b.String()
 		pos = end
+	}
+	// An insertion at the very end starts in no frame; the last frame owns it.
+	if replacementFrame == -1 && len(spans) > 0 {
+		out[len(spans)-1] += replacement
 	}
 	return out
 }

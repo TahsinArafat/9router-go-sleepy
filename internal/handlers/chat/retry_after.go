@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"math/rand/v2"
 	"net/http"
@@ -16,6 +17,22 @@ const (
 	minRetryJitterMs = 100
 	maxRetryJitterMs = 400
 )
+
+// retryAfterEligibleStatuses are the rate-limit-class statuses a synthesized
+// retry-after may decorate. A config-class terminal (422, 400, 401, 403, 404,
+// ...) must never receive a reset window that came from a different member's
+// response body.
+var retryAfterEligibleStatuses = map[int]bool{
+	http.StatusTooManyRequests:    true, // 429
+	http.StatusServiceUnavailable: true, // 503
+}
+
+// isRetryAfterEligibleStatus reports whether a final combo status is
+// rate-limit-class and may carry the pass-wide reset window. Ported from
+// OmniRoute open-sse/services/combo/unavailableRetryGate.ts (#8486 Part B).
+func isRetryAfterEligibleStatus(status int) bool {
+	return retryAfterEligibleStatuses[status]
+}
 
 // addRetryJitter adds a random jitter between minRetryJitterMs and maxRetryJitterMs
 // to a positive duration to prevent thundering-herd collisions on retry.
@@ -85,11 +102,60 @@ func comboPassRetryWait(earliest time.Duration, rateLimited bool) time.Duration 
 	return earliest
 }
 
+// billingHoldoutCooldown is the account hold-out for a billing-exhausted
+// (HTTP 402) upstream: a topped-out balance resets on a billing cycle, not a
+// rate-limit window, so the account waits out a day instead of re-entering
+// rotation to burn guaranteed 402s (issue #2330). The window is measured from
+// the response's reset hint when the response carries one; this constant is
+// the fallback. Operator-behaviour reference: 9router-pro v0.5.109-pro.33
+// ("Billing-exhausted 402 hold-out (XRouter #57)") — 24h, released early by a
+// healthy usage read.
+const billingHoldoutCooldown = 24 * time.Hour
+
+// billingHoldoutMaxCooldown caps a 402 reset hint. A billing cycle is monthly
+// at most (pro.33's longest named 402 lock is "until the next UTC month"), so
+// a hint past 31 days is malformed rather than a window to honour.
+const billingHoldoutMaxCooldown = 31 * 24 * time.Hour
+
+// balanceDeadPhrases is the unambiguous balance language that holds an
+// account out on the billing window even when the status carries no 402 of
+// its own: a provider may answer a spent balance with 403 or with a 429, and
+// waiting does not restore either. "quota exceeded" is deliberately absent: it
+// also names a rate window, and a window that clears must not hold the key
+// out for a day (9router-pro v0.5.109-pro.19, opt80 — DEAD_KEY_COOLDOWN_MS,
+// the same distinction the Pro rule table draws).
+var balanceDeadPhrases = []string{
+	"insufficient credit",
+	"insufficient balance",
+	"credit balance is too low",
+	"out of credit",
+}
+
+// isBalanceDeadMessage reports whether the upstream's message says the key
+// itself is spent, as opposed to a window that will clear on its own.
+func isBalanceDeadMessage(body []byte) bool {
+	message := strings.ToLower(extractErrorText(body))
+	for _, phrase := range balanceDeadPhrases {
+		if strings.Contains(message, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 // retryableCooldownSec returns how long a failed account must stay out of
 // rotation, in seconds, given the classifier's own backoff as the baseline.
 //
-// A 429 names the window the account is out for, in either direction: honour a
-// long one and the next request no longer re-picks an exhausted account (the
+// A balance-dead key is held out on the billing window first: the response's
+// reset hint when it carries one, else the long hold-out — never the generic
+// quota cooldown the classifier answers with, and not the 2h maxCooldownFor
+// cap, which is a rate-limit ceiling. The status 402 carries its own hint
+// reading (a billing cycle); a balance phrase on another status reads no hint,
+// because the Retry-After that travels with it is a throttle window that
+// would release a dead key in seconds.
+//
+// A 429 names the window the account is out for, in either direction: honour
+// a long one and the next request no longer re-picks an exhausted account (the
 // old code locked it for the classifier's 2s base, so the same limited account
 // came back two seconds later and absorbed another failing request), and
 // honour a short one and the bounded second pass below actually finds the
@@ -97,6 +163,19 @@ func comboPassRetryWait(earliest time.Duration, rateLimited bool) time.Duration 
 // status keeps the quota-reset reading it has always had. maxResetCooldown
 // stops a hostile or nonsensical duration from parking an account forever.
 func retryableCooldownSec(statusCode int, base time.Duration, ue *upstreamError, provider string) int {
+	if statusCode == http.StatusPaymentRequired {
+		if wait, ok := retryAfterWait(ue); ok {
+			return ceilSeconds(min(wait, billingHoldoutMaxCooldown))
+		}
+		return ceilSeconds(billingHoldoutCooldown)
+	}
+	var body []byte
+	if ue != nil {
+		body = ue.Body
+	}
+	if isBalanceDeadMessage(body) {
+		return ceilSeconds(billingHoldoutCooldown)
+	}
 	cooldown := base
 	if statusCode == http.StatusTooManyRequests {
 		if wait, ok := retryAfterWait(ue); ok {
@@ -190,7 +269,10 @@ func (p *passRetry) writeError(cw *committedResponseWriter, lastErr *upstreamErr
 	// too. The upstream content type is not trusted here: a 429 served as
 	// text/html is what makes an SDK report a parse crash instead of a quota.
 	cw.Header().Set(constants.HeaderContentType, constants.ContentTypeJSON)
-	if p.earliest > 0 {
+	// earliest is the minimum across every member of the pass, so it only
+	// describes lastErr when lastErr is itself rate-limit-class. A config-class
+	// terminal must not inherit another member's window.
+	if p.earliest > 0 && isRetryAfterEligibleStatus(lastErr.StatusCode) {
 		sec := max(ceilSeconds(p.earliest), 1)
 		cw.Header().Set("Retry-After", strconv.Itoa(sec))
 		retryAt := time.Now().UTC().Add(p.earliest)
@@ -235,6 +317,10 @@ func retryAfterWait(ue *upstreamError) (time.Duration, bool) {
 	}
 	note(parseRetryAfterHeader(ue.Header.Get("Retry-After")))
 	note(retryInfoDelay(ue.Body))
+	// Kiro states its window in AWS-style millisecond carriers rather than
+	// Retry-After. Read them here too, so the account cooldown reserved for a
+	// Kiro 429 matches the window Kiro's own clients honour.
+	note(kiroWaitDelay(ue))
 	// extractRetryAfter already resolves quotaResetDelay, "Resets in X" and the
 	// retryAfter/retry_after/resetsAt/resets_at fields; re-reading its string
 	// keeps one owner of the field names.
@@ -242,38 +328,62 @@ func retryAfterWait(ue *upstreamError) (time.Duration, bool) {
 	return longest, found
 }
 
+// retryInfoDetail is one google.rpc error detail carrying a retry wait in either
+// the camelCase or the ProtoJSON snake_case spelling, on the detail itself or in
+// its metadata map.
+type retryInfoDetail struct {
+	Type            string `json:"@type"`
+	RetryDelay      string `json:"retryDelay"`
+	RetryDelaySnake string `json:"retry_delay"`
+	MetadataMap     struct {
+		RetryDelay      string `json:"retryDelay"`
+		RetryDelaySnake string `json:"retry_delay"`
+	} `json:"metadata"`
+}
+
+// retryDelayTier is the spelling precedence a wait is read in: the existing
+// camelCase carrier first, the ProtoJSON snake_case carrier as fallback.
+type retryDelayTier int
+
+const (
+	camelTier retryDelayTier = iota
+	snakeTier
+)
+
+// fields returns the candidate wait strings for one spelling tier, detail first
+// then metadata.
+func (d retryInfoDetail) fields(t retryDelayTier) []string {
+	if t == camelTier {
+		return []string{d.RetryDelay, d.MetadataMap.RetryDelay}
+	}
+	return []string{d.RetryDelaySnake, d.MetadataMap.RetryDelaySnake}
+}
+
 // retryInfoDelay reads the google.rpc.RetryInfo detail a rate-limited Gemini
-// request carries. retryDelay sits on the detail itself, not inside ErrorInfo
-// metadata, so extractResetDuration (which only looks for quotaResetDelay there)
-// never sees it — and Google's most common carrier of the wait was therefore
-// invisible to the whole cooldown/failover path.
+// request carries. Both the camelCase (retryDelay) and the ProtoJSON snake_case
+// (retry_delay) spellings are honored on the detail and in its metadata, with
+// the existing valid camelCase value selected before any snake_case fallback —
+// the precedence parseStructuredRetryDelayField(detail, allowZero, "retryDelay",
+// "retry_delay") pins in upstream router-for-me/CLIProxyAPI@251c401d.
 func retryInfoDelay(body []byte) (time.Duration, bool) {
 	if len(body) == 0 {
 		return 0, false
 	}
 	var rpcErr struct {
 		Error struct {
-			Details []struct {
-				Type        string `json:"@type"`
-				RetryDelay  string `json:"retryDelay"`
-				MetadataMap struct {
-					RetryDelay string `json:"retryDelay"`
-				} `json:"metadata"`
-			} `json:"details"`
+			Details []retryInfoDetail `json:"details"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &rpcErr); err != nil {
 		return 0, false
 	}
-	for _, d := range rpcErr.Error.Details {
-		if !strings.Contains(d.Type, "RetryInfo") && d.RetryDelay == "" && d.MetadataMap.RetryDelay == "" {
-			continue
-		}
-		if dur, ok := parseDurationString(d.RetryDelay); ok {
-			return dur, true
-		}
-		if dur, ok := parseDurationString(d.MetadataMap.RetryDelay); ok {
-			return dur, true
+	for _, tier := range []retryDelayTier{camelTier, snakeTier} {
+		for _, d := range rpcErr.Error.Details {
+			for _, raw := range d.fields(tier) {
+				if dur, ok := parseDurationString(raw); ok {
+					return dur, true
+				}
+			}
 		}
 	}
 	return 0, false
@@ -302,8 +412,8 @@ func parseRetryAfterHeader(v string) (time.Duration, bool) {
 }
 
 // parseRetryAfterValue reads a Retry-After carried in a JSON body, which
-// upstreams spell as an RFC3339 timestamp, a Go duration ("120s") or bare
-// seconds ("120").
+// upstreams spell as an RFC3339 timestamp, a Unix epoch in seconds or
+// milliseconds, a Go duration ("120s") or bare seconds ("120").
 func parseRetryAfterValue(v string) (time.Duration, bool) {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -312,6 +422,19 @@ func parseRetryAfterValue(v string) (time.Duration, bool) {
 	if t, err := time.Parse(time.RFC3339, v); err == nil {
 		if d := time.Until(t); d > 0 {
 			return d, true
+		}
+		return 0, false
+	}
+	// A long all-digit value is an epoch, not a delay: 1796000000 seconds is a
+	// date, and read as a duration it would be a 57-year wait. A short one
+	// ("120") stays the bare-seconds form parseDurationString already reads.
+	if len(v) >= 10 && strings.IndexFunc(v, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+		if ts, ok := retryAfterEpochInstant(jsontext.Value(v)); ok {
+			if t, err := time.Parse(time.RFC3339, ts); err == nil {
+				if d := time.Until(t); d > 0 {
+					return d, true
+				}
+			}
 		}
 		return 0, false
 	}

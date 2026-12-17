@@ -2,24 +2,14 @@ package executor
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
-	"time"
 
 	"9router/proxy/internal/constants"
-	"9router/proxy/internal/guardrails"
-	"9router/proxy/internal/jsonfence"
-	"9router/proxy/internal/log"
-	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy"
-	"9router/proxy/internal/shutdown"
 	"9router/proxy/internal/translator"
-	"encoding/json/jsontext"
-	json "encoding/json/v2"
 )
 
 // sseSniffBytes bounds the head read that decides a mislabelled stream: SSE
@@ -87,196 +77,6 @@ type replayBody struct {
 	io.Closer
 }
 
-// renameMaxTokensBody moves max_tokens onto max_completion_tokens and drops
-// the old key, keeping an explicit client-sent target value. A body without
-// max_tokens, or one that does not parse as an object, returns unchanged.
-func renameMaxTokensBody(body []byte) []byte {
-	var m map[string]jsontext.Value
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	raw, ok := m["max_tokens"]
-	if !ok {
-		return body
-	}
-	if _, exists := m["max_completion_tokens"]; !exists {
-		m["max_completion_tokens"] = raw
-	}
-	delete(m, "max_tokens")
-	out, err := marshalStable(m)
-	if err != nil {
-		return body
-	}
-	return out
-}
-
-// volcengineArkGLM5OutputCeiling is Volcengine Ark's output-token ceiling for
-// GLM-5 models. Ark answers HTTP 400 for a GLM-5 request that asks for more
-// than this, so a client budget above it is folded down before dispatch.
-const volcengineArkGLM5OutputCeiling = 4096
-
-// clampVolcengineArkGLM5OutputTokens folds a GLM-5 output budget above the
-// Ark ceiling down to the model's capability ceiling (capped at Ark's 4096).
-// A budget at or below the ceiling, a request that sets no budget, and every
-// non-GLM-5 model are left byte-identical. All three output-budget spellings
-// are clamped: max_tokens, max_completion_tokens and max_output_tokens.
-func clampVolcengineArkGLM5OutputTokens(provider string, body []byte) []byte {
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	model, _ := m["model"].(string)
-	if !isVolcengineArkGLM5Model(model) {
-		return body
-	}
-	// Ark's GLM-5 output ceiling, further bounded by the model's declared
-	// maxOutput from the capability registry when one is specified.
-	maxOutputCap := volcengineArkGLM5OutputCeiling
-	if maxOutput := providers.GetCapabilitiesForModel(provider, model).MaxOutput; maxOutput > 0 && maxOutput < maxOutputCap {
-		maxOutputCap = maxOutput
-	}
-	changed := false
-	for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-		v, ok := m[field]
-		if !ok {
-			continue
-		}
-		n, ok := outputBudgetOf(v)
-		if !ok || n <= int64(maxOutputCap) {
-			continue
-		}
-		m[field] = maxOutputCap
-		changed = true
-	}
-	if !changed {
-		return body
-	}
-	out, err := marshalStable(m)
-	if err != nil {
-		return body
-	}
-	return out
-}
-
-// isVolcengineArkGLM5Model reports whether a model id is a GLM-5 model whose
-// output is capped at the Ark ceiling: any model id containing 'glm-5'
-// (case-insensitive), e.g. bare glm-5*, GLM-5.1, glm-5-turbo,
-// zai-org/GLM-5.2, or a Doubao-family id carrying the glm-5 qualifier.
-func isVolcengineArkGLM5Model(model string) bool {
-	return strings.Contains(strings.ToLower(model), "glm-5")
-}
-
-// DowngradeJsonSchemaToJSONObject downgrades response_format from "json_schema"
-// to {"type":"json_object"} for providers like DeepSeek or openai-compatible nodes
-// that do not support OpenAI Structured Outputs (upstream decolua/9router PR #5304).
-func DowngradeJsonSchemaToJSONObject(body []byte) []byte {
-	var m map[string]jsontext.Value
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	rawRF, ok := m["response_format"]
-	if !ok || len(rawRF) == 0 {
-		return body
-	}
-	var rf struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(rawRF, &rf); err != nil {
-		return body
-	}
-	if rf.Type != "json_schema" {
-		return body
-	}
-	m["response_format"] = jsontext.Value(`{"type":"json_object"}`)
-	if out, err := json.Marshal(m); err == nil {
-		return out
-	}
-	return body
-}
-
-// normalizeGroqGPTOSSRequest patches a Groq gpt-oss request so strict JSON
-// validation survives the model's Harmony reasoning channel. Groq answers
-// 400 json_validate_failed ("Failed to validate JSON") when a structured
-// response_format rides next to a raw/unparsed reasoning stream that leaks
-// analysis-channel text into the content. Pinning reasoning_format to
-// "parsed" moves the chain-of-thought into message.reasoning and leaves the
-// JSON payload clean. A client-supplied reasoning_format is respected.
-// Non-gpt-oss Groq models and non-JSON requests are left byte-identical.
-//
-// It also clamps reasoning_effort to Groq's enum for gpt-oss
-// (low|medium|high, probed live 2026-11-07: minimal/xhigh/auto/none/max all
-// answer 400). Out-of-range levels coming from the unified thinking pass
-// (the capability table advertises minimal..xhigh for gpt-oss) are folded to
-// the nearest valid level by rank; a valid level or an absent effort is
-// left untouched. This clamp runs on every gpt-oss request, not only JSON
-// ones, because the 400 is unrelated to response_format.
-func normalizeGroqGPTOSSRequest(body []byte) []byte {
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		return body
-	}
-	model, _ := m["model"].(string)
-	if !isGroqGPTOSSModel(model) {
-		return body
-	}
-	changed := false
-	if clamped, ok := clampGroqReasoningEffort(m["reasoning_effort"]); ok {
-		m["reasoning_effort"] = clamped
-		changed = true
-	}
-	if rf, ok := m["response_format"]; ok {
-		if rfMap, ok := rf.(map[string]any); ok {
-			if rfType, _ := rfMap["type"].(string); rfType == "json_object" || rfType == "json_schema" {
-				if _, exists := m["reasoning_format"]; !exists {
-					m["reasoning_format"] = "parsed"
-					changed = true
-				}
-			}
-		}
-	}
-	if !changed {
-		return body
-	}
-	if out, err := marshalStable(m); err == nil {
-		return out
-	}
-	return body
-}
-
-// clampGroqReasoningEffort folds a reasoning_effort outside Groq's
-// gpt-oss enum (low|medium|high) to the nearest valid level by rank.
-// Ranking follows the unified effort vocabulary (none < minimal < low <
-// medium < high < xhigh < max): anything at or below low becomes low,
-// anything at or above high becomes high, anything else (auto, unknown,
-// non-string) becomes medium. (clamped, true) when the wire value must
-// change; a valid level or an absent effort returns ("", false).
-func clampGroqReasoningEffort(v any) (string, bool) {
-	s, ok := v.(string)
-	if !ok {
-		if v == nil {
-			return "", false
-		}
-		return "medium", true
-	}
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "low", "medium", "high":
-		return "", false
-	case "", "none", "minimal", "default":
-		return "low", true
-	case "xhigh", "max", "ultra":
-		return "high", true
-	}
-	return "medium", true
-}
-
-// isGroqGPTOSSModel reports whether a Groq wire model id is a gpt-oss
-// Harmony model (openai/gpt-oss-120b, openai/gpt-oss-20b) whose reasoning
-// stream must be parsed for structured outputs to validate.
-func isGroqGPTOSSModel(model string) bool {
-	lower := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(lower, "gpt-oss")
-}
-
 // applyToolNameAlias rewrites req.Body to alias tool names that violate the
 // upstream's function-name constraint (over 64 chars, or carrying a char
 // outside [A-Za-z0-9_-]) for the providers that enforce it, and returns the
@@ -315,11 +115,12 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		req.Body = normalizeGroqGPTOSSRequest(req.Body)
 	}
 	if req.Provider == "volcengine-ark" {
-		// Volcengine Ark answers HTTP 400 when a GLM-5 model is asked for more
-		// than its output-token ceiling, so a client budget above it is folded
-		// down before the request leaves the upstream. The ceiling is the model's
-		// declared maxOutput from the capability registry, capped at Ark's 4096.
-		req.Body = clampVolcengineArkGLM5OutputTokens(req.Provider, req.Body)
+		// Volcengine Ark answers HTTP 400 when a GLM-5 or Kimi model is asked
+		// for more than its endpoint ceiling (4096 and 32768 respectively), so
+		// a client budget above it is folded down before the request leaves the
+		// upstream. The ceiling is further bounded by the model's declared
+		// maxOutput from the capability registry when that is lower.
+		req.Body = clampVolcengineArkOutputTokens(req.Provider, req.Body)
 	}
 	body := req.Body
 	if isMistralVibeRequest(req) {
@@ -333,6 +134,27 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 				}
 				return snapMistralVibeReasoningEffort(body, detail)
 			}
+		}
+	}
+	if req.OnUpstreamError == nil {
+		req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
+			if rewritten, ok := claudeThinkingRecovery(body, status, detail); ok {
+				return rewritten, true
+			}
+			return DowngradeRejectedToolChoice(body, status, detail)
+		}
+	} else {
+		// Preserve an existing provider hook while still allowing the generic
+		// forced-pin repair. The composed hook remains one replay total.
+		providerHook := req.OnUpstreamError
+		req.OnUpstreamError = func(status int, detail []byte) ([]byte, bool) {
+			if rewritten, ok := providerHook(status, detail); ok {
+				return rewritten, true
+			}
+			if rewritten, ok := claudeThinkingRecovery(body, status, detail); ok {
+				return rewritten, true
+			}
+			return DowngradeRejectedToolChoice(body, status, detail)
 		}
 	}
 	// The response body is transferred to bodyCloser below, not leaked here.
@@ -368,6 +190,12 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 	forwardUpstreamResponseHeaders(w, resp.Header)
 
 	if req.IsStream {
+		if isOllamaNDJSONResponse(req.Provider, resp.Header) {
+			// Ollama's native stream is NDJSON, not SSE, so the document branch
+			// below would read the whole 200, fail the JSON parse, and report a
+			// healthy stream as an unusable body (upstream a63ed187).
+			return relayOllamaNDJSON(w, resp.Body, req.ResponseBuf)
+		}
 		streamBody := io.ReadCloser(resp.Body)
 		if !isEventStreamResponse(resp.Header) {
 			// A 200 that is not an event stream is usually one document, not
@@ -430,387 +258,15 @@ func ForwardOpenAI(w http.ResponseWriter, req *Request) error {
 		raw = normalizeMistralVibeCompletion(raw)
 		return jsonResponse(req.Ctx, w, bytes.NewReader(raw), req.TranslateResp, req.ResponseBuf)
 	}
-	return jsonResponse(req.Ctx, w, resp.Body, req.TranslateResp, req.ResponseBuf)
-}
-
-func execSSEStream(w http.ResponseWriter, upstream io.Reader, req *Request) error {
-	startTime := req.StartTime
-	if startTime.IsZero() {
-		startTime = time.Now()
+	buffered := io.ReadCloser(resp.Body)
+	if isEventStreamResponse(resp.Header) {
+		// An SSE-only upstream answered a non-streaming request with an event
+		// stream. Buffering it below must not hang forever when the upstream
+		// stalls mid-stream: the same watchdog the streaming branch arms
+		// bounds every idle gap, and the aborted read surfaces 502 so combo
+		// fallback rotates (#2322).
+		buffered = proxy.NewStallReaderWithContext(req.Ctx, resp.Body, req.Config.ResolveStallTimeout(proxy.ResolveDefaultStallTimeout()), "openai-nonstream")
+		bodyCloser = buffered
 	}
-	return sseStream(sseStreamOpts{
-		W: w, Upstream: upstream, Translate: req.TranslateResp, StartTime: startTime,
-		TTFT: req.TTFT, Buf: req.ResponseBuf, Ctx: req.Ctx, ToolNameMap: req.ToolNameMap,
-		LiftReasoningAliases: req.LiftReasoningAliases,
-		MistralVibe:          isMistralVibeRequest(req),
-	})
-}
-
-// isEventStreamResponse reports whether an upstream response is an event
-// stream. A missing Content-Type is not one: the body decides.
-func isEventStreamResponse(h http.Header) bool {
-	return strings.HasPrefix(strings.ToLower(h.Get("Content-Type")), "text/event-stream")
-}
-
-// sseStreamOpts bundles sseStream inputs. Eight positional params (an
-// io.Reader next to an io.Writer, two adjacent time/TTFT values) made call
-// sites unreadable; named fields fix the call sites while the function body
-// intentionally keeps short local aliases.
-type sseStreamOpts struct {
-	W           http.ResponseWriter
-	Upstream    io.Reader
-	Translate   bool
-	StartTime   time.Time
-	TTFT        *int64
-	Buf         io.Writer
-	Ctx         context.Context
-	ToolNameMap map[string]string
-	// LiftReasoningAliases patches passthrough deltas to expose alias-shaped
-	// thinking as reasoning_content (opencode quirk).
-	LiftReasoningAliases bool
-	// MistralVibe enables GLM content-part normalization and tool-call finish
-	// repair on the /v1/chat/completions wire.
-	MistralVibe bool
-}
-
-// sseStream pipes SSE chunks to client with optional format translation.
-func sseStream(o sseStreamOpts) error {
-	w, upstream := o.W, o.Upstream
-	translate, startTime := o.Translate, o.StartTime
-	ttft, buf := o.TTFT, o.Buf
-	ctx, toolNameMap := o.Ctx, o.ToolNameMap
-	liftAliases := o.LiftReasoningAliases
-
-	// A /v1/responses client on a Chat Completions upstream needs the answer
-	// replayed as Responses events. The branch sits ahead of the header write
-	// because the bridge owns its own writer, and ahead of the Claude branch
-	// because translateResponse describes a Claude client, which a Responses
-	// client never sets.
-	if translator.NeedsResponsesBridge(ctx) {
-		if o.MistralVibe {
-			o.Upstream = &mistralVibeSSEPatchReader{
-				src: o.Upstream, patcher: &mistralVibeStreamPatcher{},
-			}
-		}
-		return streamChatToResponses(o)
-	}
-
-	hw := proxy.NewHeartbeatWriter(ctx, w, 0)
-	defer hw.Close()
-	flusher := proxy.WriteSSEHeaders(hw)
-
-	if !translate {
-		if toolNameMap != nil {
-			decloaker := NewClaudeStreamDecloaker(toolNameMap)
-			var writeErr error
-			doneSent := false
-			sawTerminal := false // saw message_delta (with stop_reason) or message_stop
-			var streamUsage *translator.OpenAIUsage
-			err := proxy.ScanStream(upstream, func(chunk []byte) {
-				if writeErr != nil || doneSent {
-					return
-				}
-				events := decloaker.Events(chunk)
-				for _, ev := range events {
-					if len(ev.Payload) == 0 {
-						continue
-					}
-					if liftAliases {
-						ev.Payload = liftReasoningAliasesPayload(ev.Payload)
-					}
-					if bytes.Contains(ev.Payload, []byte(`"message_delta"`)) || bytes.Contains(ev.Payload, []byte(`"message_stop"`)) {
-						sawTerminal = true
-					}
-					if bytes.Equal(bytes.TrimSpace(ev.Payload), []byte("[DONE]")) {
-						line := fmt.Appendf(nil, "data: [DONE]\n\n")
-						if _, werr := hw.Write(line); werr != nil {
-							writeErr = werr
-						}
-						if flusher != nil {
-							flusher.Flush()
-						}
-						doneSent = true
-						return
-					}
-					if acc := translator.AccumulateClaudeStreamUsage(streamUsage, ev.Payload); acc != nil && acc != streamUsage {
-						streamUsage = acc
-						translator.SetUsage(ctx, streamUsage)
-					}
-					markTTFT(&Request{TTFT: ttft, StartTime: startTime}, startTime)
-					if buf != nil {
-						_, _ = buf.Write(ev.Payload)
-					}
-					var line []byte
-					if ev.Type != "" {
-						line = fmt.Appendf(nil, "event: %s\ndata: %s\n\n", ev.Type, string(ev.Payload))
-					} else {
-						line = fmt.Appendf(nil, "data: %s\n\n", string(ev.Payload))
-					}
-					if _, werr := hw.Write(line); werr != nil {
-						// Client went away mid-stream: stop feeding it and report
-						// the abort instead of recording a 200.
-						writeErr = werr
-						return
-					}
-					if flusher != nil {
-						flusher.Flush()
-					}
-				}
-			})
-			if writeErr != nil {
-				return fmt.Errorf("write to client: %w", writeErr)
-			}
-			// Truncated or mid-stream aborted upstream. HTTP 200 is already
-			// on the wire, so report the failure in-band: openai-python
-			// raises on a `data:` payload carrying `error` rather than
-			// keeping the truncated text (upstream 93001213).
-			if err != nil || !sawTerminal {
-				code, message := proxy.ClassifyStreamAbort(err)
-				_, _ = hw.Write(proxy.BuildStreamErrorBytes(code, message, proxy.SSEFormatClaude))
-				if flusher != nil {
-					flusher.Flush()
-				}
-			}
-			return err
-		}
-		var patchers []func([]byte) []byte
-		if liftAliases {
-			patchers = append(patchers, liftReasoningAliasesPayload)
-		}
-		// One stateful decoder per stream: visible Composer text can span chunks and
-		// the  closing tag can be split across chunk boundaries.
-		composerDecoder := &composerThinkingDecoder{}
-		patchers = append(patchers, composerDecoder.Process)
-		if o.MistralVibe {
-			patchers = append(patchers, (&mistralVibeStreamPatcher{}).Process)
-		}
-		var streamUsage *translator.OpenAIUsage
-		return proxy.SSECopy(hw, upstream, flusher, func(chunk []byte) {
-			markTTFT(&Request{TTFT: ttft, StartTime: startTime}, startTime)
-			if buf != nil {
-				_, _ = buf.Write(chunk)
-			}
-			streamUsage = captureUsageFromSSEChunk(ctx, streamUsage, chunk)
-		}, patchers...)
-	}
-
-	sessionKey := translator.NewSessionKey("stream")
-	defer translator.ClearStreamState(sessionKey)
-	// Body-size input estimate seeded before the first chunk: the terminal
-	// usage block falls back to it when the upstream never reports usage, so
-	// the client's context meter still moves and auto-compact can fire.
-	if est := translator.PromptEstimateFromContext(ctx); est > 0 {
-		translator.SeedStreamPromptEstimate(sessionKey, est)
-	}
-	finished := false
-	err := proxy.ScanStream(upstream, func(chunk []byte) {
-		translated, err := translator.TranslateOpenAIToClaudeStreamSession(sessionKey, chunk)
-		if err != nil {
-			log.Error("executor", "translate error", "error", err)
-			return
-		}
-		if translated == nil {
-			return
-		}
-		if bytes.Contains(translated, []byte("[DONE]")) {
-			finished = true
-		}
-		markTTFT(&Request{TTFT: ttft, StartTime: startTime}, startTime)
-		if buf != nil {
-			_, _ = buf.Write(translated)
-		}
-		hw.Write(translated)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	})
-	// A stream that ends without [DONE] still owes the client its terminal:
-	// the finish chunk may have deferred it waiting for a usage chunk that
-	// never came, or the upstream died mid-turn. Both close here, before the
-	// shutdown [DONE] so the client sees delta+stop then [DONE].
-	if endChunk := translator.EnsureStreamClosed(sessionKey); len(endChunk) > 0 {
-		_, _ = hw.Write(endChunk)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	// Same shutdown terminator as the chat path: end with [DONE] on abort.
-	if shutdown.Fired() && !finished {
-		hw.Write([]byte("data: [DONE]\n\n"))
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	// Pull actual accumulated usage (incl. cached tokens) out of the session so
-	// the log sees real numbers instead of the fallback estimate.
-	if usage := translator.GetStreamUsage(sessionKey); usage != nil {
-		translator.SetUsage(ctx, usage)
-	}
-	return err
-}
-
-// captureUsageFromSSEChunk accumulates usage from SSE frames across chunks.
-// acc carries the running Claude stream usage (message_start + message_delta)
-// across calls; the caller threads it back in. A Claude event is handled first
-// because a message_delta carries only output_tokens, and the generic parsers
-// would otherwise replace the prompt/cache figures set at message_start.
-func captureUsageFromSSEChunk(ctx context.Context, acc *translator.OpenAIUsage, chunk []byte) *translator.OpenAIUsage {
-	const maxUsageFrame = 1 << 20
-	trimmed := bytes.TrimSpace(chunk)
-	if len(trimmed) > maxUsageFrame {
-		trimmed = trimmed[:maxUsageFrame]
-	}
-	if !bytes.Contains(trimmed, []byte("data:")) {
-		return acc
-	}
-	// Every parser the scan feeds requires the JSON `"usage"` key, so a chunk
-	// without the substring cannot yield usage. The check is what keeps this
-	// cheap: without it, each read pays a fresh ScanStream — a new 64KB
-	// scanner buffer per call — on content chunks that never carry usage.
-	if !bytes.Contains(trimmed, []byte(`"usage"`)) {
-		return acc
-	}
-	_ = proxy.ScanStream(bytes.NewReader(trimmed), func(payload []byte) {
-		if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
-			return
-		}
-		if next := translator.AccumulateClaudeStreamUsage(acc, payload); next != acc {
-			acc = next
-			translator.SetUsage(ctx, acc)
-			return
-		}
-		usage := translator.ParseResponseUsage(payload)
-		if usage == nil {
-			usage = translator.ParseResponsesUsage(payload)
-		}
-		if usage != nil {
-			acc = usage
-			translator.SetUsage(ctx, usage)
-		}
-	})
-	return acc
-}
-
-// jsonResponse writes the upstream JSON response with optional translation.
-func jsonResponse(ctx context.Context, w http.ResponseWriter, upstream io.Reader, translate bool, buf io.Writer) error {
-	body, err := io.ReadAll(io.LimitReader(upstream, constants.MaxUpstreamBodyBytes))
-	if err != nil {
-		return fmt.Errorf("read upstream response: %w", err)
-	}
-
-	body = translator.UnwrapClineEnvelope(body)
-
-	// An SSE-only upstream ignores `stream:false` and answers with an event
-	// stream anyway. Writing that under an `application/json` header hands the
-	// client text its JSON.parse cannot read, so fold the stream into one
-	// chat.completion first. A body whose first line is not `data:`/`event:`
-	// is not SSE and is left exactly as it was.
-	if proxy.LooksLikeSSE(body) {
-		folded, ok := sseToOpenAIJSON(body)
-		if !ok {
-			// SSE-shaped but carrying no completion chunk. Relabelling it as
-			// JSON would repeat the bug, and a 502 lets combo fallback move
-			// on to the next account.
-			return proxy.UpstreamFailure(http.StatusBadGateway, proxy.NoCompletionInStream)
-		}
-		body = folded
-	}
-
-	if armed, canFallback := proxy.ZeroContentProbe(ctx); armed && proxy.IsZeroContentResponse(body) {
-		if canFallback {
-			return &proxy.ZeroContentError{Body: body}
-		}
-		// The last member of a combo serves its zero-content response normally (FR3).
-	} else if err := proxy.EmptyUpstreamError(body); err != nil && !proxy.EmptyCompletionAllowed(ctx) {
-		return err
-	}
-
-	// Outbound guardrails. The body is whole in hand and nothing has been
-	// written yet, so a block can still become a real status code rather than
-	// a cut stream, and a mask can rewrite the answer before any of it is
-	// relayed. The policy travels on the context, which every executor already
-	// carries, so this covers every provider without threading an engine
-	// through every call site that ends up here.
-	filtered, gerr := guardrails.ApplyBuffered(ctx, body)
-	if gerr != nil {
-		return guardrailBlockFailure(gerr)
-	}
-	body = filtered
-	// A model asked for machine-readable JSON may still answer with a ```json
-	// fence. Unwrap it here — after the guardrail has seen the model's own
-	// words, before either write path hands bytes to the client — so the
-	// unwrapped body is what the log buffer and both the OpenAI and Claude
-	// write paths send. Only a body whose contents parse as JSON is unwrapped,
-	// and only for a request that asked for JSON.
-	body = jsonfence.ApplyContents(ctx, body)
-
-	if buf != nil {
-		buf.Write(body)
-	}
-
-	// A /v1/responses client on a Chat Completions upstream needs the answer in
-	// the Responses shape; translate marks a Claude client, which it is not.
-	// The raw Chat body still went to the log buffer and to usage parsing,
-	// exactly as it does for the Claude path.
-	if translator.NeedsResponsesBridge(ctx) {
-		return jsonResponseAsResponses(ctx, w, body)
-	}
-
-	if translate {
-		translated, usage, err := translator.TranslateOpenAIToClaude(body)
-		if err == nil && usage != nil {
-			if ctx != nil {
-				translator.SetUsage(ctx, usage)
-			} else {
-				translator.SetLastUsage(usage)
-			}
-		}
-		if err != nil || translated == nil {
-			log.Error("executor", "json translate error", "error", err)
-			// A Claude client cannot read a Chat Completions body. Serving it
-			// under a 200 hands the client JSON that is not a Message — the
-			// "HTTP 200 … body is JSON but not a Message" report. Fail as an
-			// upstream error so the router can fall back, same as the retired
-			// chat path (handlers/chat/forward.go).
-			return proxy.UpstreamFailure(http.StatusBadGateway,
-				"upstream response could not be translated to Claude format")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write(translated)
-		return nil
-	}
-
-	if usage := translator.ParseResponseUsage(body); usage != nil {
-		if ctx != nil {
-			translator.SetUsage(ctx, usage)
-		} else {
-			translator.SetLastUsage(usage)
-		}
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write(body)
-	return nil
-}
-
-// sseDataFrames returns the JSON payload of every `data:` frame.
-func sseDataFrames(body []byte) [][]byte {
-	var frames [][]byte
-	for _, line := range strings.Split(string(body), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(trimmed[5:])
-		if payload == "" {
-			continue
-		}
-		if payload == "[DONE]" {
-			continue
-		}
-		frames = append(frames, []byte(payload))
-	}
-	return frames
+	return jsonResponse(req.Ctx, w, buffered, req.TranslateResp, req.ResponseBuf)
 }

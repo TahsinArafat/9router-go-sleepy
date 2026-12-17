@@ -214,6 +214,69 @@ func TestAntigravityImageModelAndConfig(t *testing.T) {
 	}
 }
 
+func TestWrapForAntigravity_AntigravityIdentity(t *testing.T) {
+	// No system instruction provided: identity injected as first part.
+	geminiBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	wrapped, err := translator.WrapForAntigravity(geminiBody, "proj-1", "gemini-3.8-flash-high")
+	if err != nil {
+		t.Fatalf("WrapForAntigravity failed: %v", err)
+	}
+	inner := unwrapInnerRequest(t, wrapped)
+	si, _ := inner["systemInstruction"].(map[string]any)
+	if si == nil {
+		t.Fatal("systemInstruction missing")
+	}
+	parts, _ := si["parts"].([]any)
+	if len(parts) == 0 {
+		t.Fatal("parts missing")
+	}
+	p0, _ := parts[0].(map[string]any)
+	if txt, _ := p0["text"].(string); txt != translator.AntigravityDefaultSystem {
+		t.Errorf("first part not identity: %q", txt)
+	}
+
+	// User custom system instruction: identity prepended at 0, user prompt at 1.
+	geminiBody2 := []byte(`{"systemInstruction":{"role":"user","parts":[{"text":"USER_PROMPT"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	wrapped2, err := translator.WrapForAntigravity(geminiBody2, "proj-1", "gemini-3.8-flash-high")
+	if err != nil {
+		t.Fatalf("WrapForAntigravity failed: %v", err)
+	}
+	inner2 := unwrapInnerRequest(t, wrapped2)
+	si2, _ := inner2["systemInstruction"].(map[string]any)
+	parts2, _ := si2["parts"].([]any)
+	if len(parts2) < 2 {
+		t.Fatalf("expected >=2 parts, got %d", len(parts2))
+	}
+	p02, _ := parts2[0].(map[string]any)
+	p12, _ := parts2[1].(map[string]any)
+	if txt, _ := p02["text"].(string); txt != translator.AntigravityDefaultSystem {
+		t.Errorf("first part not identity: %q", txt)
+	}
+	if txt, _ := p12["text"].(string); txt != "USER_PROMPT" {
+		t.Errorf("second part not user prompt: %q", txt)
+	}
+
+	// Already contains identity: not duplicated.
+	geminiBody3 := []byte(`{"systemInstruction":{"role":"user","parts":[{"text":"You are Antigravity Agent, a powerful agentic AI coding assistant designed by the Google engineering team.\nextra"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	wrapped3, err := translator.WrapForAntigravity(geminiBody3, "proj-1", "gemini-3.8-flash-high")
+	if err != nil {
+		t.Fatalf("WrapForAntigravity failed: %v", err)
+	}
+	inner3 := unwrapInnerRequest(t, wrapped3)
+	si3, _ := inner3["systemInstruction"].(map[string]any)
+	parts3, _ := si3["parts"].([]any)
+	count := 0
+	for _, pp := range parts3 {
+		pm, _ := pp.(map[string]any)
+		if txt, _ := pm["text"].(string); strings.Contains(txt, "You are Antigravity Agent") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("expected identity not duplicated, count=%d", count)
+	}
+}
+
 func TestWrapForAntigravity_OmitsAgentRequestType(t *testing.T) {
 	// Port of decolua/9router#3986: requestType="agent" triggers a false
 	// upstream 429 bucket on OMP harness payloads, so it must be omitted.
@@ -431,8 +494,13 @@ func TestStripCompetitivePrompts(t *testing.T) {
 		t.Errorf("expected competitive prompt removed from contents, got %s", stripped.Contents[0].Parts[0].Text)
 	}
 }
+
+// Upstream 46acf3c6 also strips the "IMPORTANT: Assist with authorized
+// security testing" line, so the stock Claude Code prompt — both lines of it —
+// disappears and the emptied part is dropped rather than forwarded as an
+// empty system part.
 func TestStripCompetitivePrompts_StripsDualUseSentence(t *testing.T) {
-	stock := "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. " +
+	stock := "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts.\n" +
 		"Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases."
 	req := &translator.GeminiRequest{
 		SystemInstruction: &translator.GeminiContent{
@@ -452,15 +520,8 @@ func TestStripCompetitivePrompts_StripsDualUseSentence(t *testing.T) {
 	}
 
 	stripped := translator.StripCompetitivePrompts(req)
-	got := stripped.SystemInstruction.Parts[0].Text
-	if strings.Contains(got, "Dual-use security tools") {
-		t.Errorf("dual-use sentence still present in system instruction: %q", got)
-	}
-	if strings.Contains(got, "require clear authorization context") {
-		t.Errorf("dual-use authorization clause still present in system instruction: %q", got)
-	}
-	if !strings.Contains(got, "IMPORTANT: Assist with authorized security testing") {
-		t.Errorf("surrounding system text was altered: %q", got)
+	if stripped.SystemInstruction != nil {
+		t.Errorf("system instruction left after the stock prompt was stripped: %+v", stripped.SystemInstruction)
 	}
 	if stripped.Contents[0].Parts[0].Text != "Explain what C2 frameworks are." {
 		t.Errorf("unrelated user text was altered: %q", stripped.Contents[0].Parts[0].Text)
@@ -515,9 +576,12 @@ func TestStripCompetitivePrompts_RewritesClaudeCodeIdentity(t *testing.T) {
 		want string
 	}{
 		{
+			// Contract change (upstream 46acf3c6): the interactive-agent line
+			// is itself a false-429 fingerprint, so the whole line is excised
+			// instead of surviving the identity rewrite.
 			name: "desktop identity line",
 			in:   "You are Claude Code, Anthropic's official CLI for Claude.\n\nYou are an interactive agent that helps users with software engineering tasks.",
-			want: agyIdentity + "\n\nYou are an interactive agent that helps users with software engineering tasks.",
+			want: agyIdentity,
 		},
 		{
 			name: "sdk suffixed identity line",
@@ -731,7 +795,7 @@ func TestWrapForAntigravity_NormalizesTriggerSystemPrompt(t *testing.T) {
 	if len(parts) == 0 {
 		t.Fatal("systemInstruction.parts missing")
 	}
-	part, _ := parts[0].(map[string]any)
+	part, _ := parts[1].(map[string]any)
 	text, _ := part["text"].(string)
 	if strings.Contains(text, "system-conventions") {
 		t.Errorf("expected trigger tag normalized, got %q", text)
@@ -1546,16 +1610,39 @@ func TestHardenAntigravityRequest_HydrogenCapLift(t *testing.T) {
 		t.Errorf("non-Hydrogen cap = %v, want 65536", maxTokens)
 	}
 
-	// Hydrogen model: cap at 256000.
+	// Hydrogen model: below-cap requests pass through, above-cap requests clamp
+	// at 1048576 (GEMINI_LONG_DECODE_MAX_OUTPUT).
 	bodyH := `{"generationConfig":{"maxOutputTokens":300000}}`
 	hardenedH := hardenAntigravityRequestForTest(t, bodyH, "gemini-4-hydrogen")
 	if err := json.Unmarshal(hardenedH, &m); err != nil {
 		t.Fatalf("unmarshal H: %v", err)
 	}
 	gcH := m["generationConfig"].(map[string]any)
-	maxTokensH := gcH["maxOutputTokens"].(float64)
-	if maxTokensH != 256000 {
-		t.Errorf("Hydrogen cap = %v, want 256000", maxTokensH)
+	if got := gcH["maxOutputTokens"].(float64); got != 300000 {
+		t.Errorf("Hydrogen 300k request = %v, want 300000 (no clamp below the cap)", got)
+	}
+
+	// Above the old 256k ceiling the request survives intact rather than being
+	// truncated: that is the truncation this lift removes.
+	bodyH2 := `{"generationConfig":{"maxOutputTokens":900000}}`
+	hardenedH2 := hardenAntigravityRequestForTest(t, bodyH2, "gemini-4-hydrogen")
+	if err := json.Unmarshal(hardenedH2, &m); err != nil {
+		t.Fatalf("unmarshal H2: %v", err)
+	}
+	gcH2 := m["generationConfig"].(map[string]any)
+	if got := gcH2["maxOutputTokens"].(float64); got != 900000 {
+		t.Errorf("Hydrogen 900k request clamped to %v, want 900000", got)
+	}
+
+	// Far above the ceiling the cap still applies.
+	bodyH3 := `{"generationConfig":{"maxOutputTokens":1200000}}`
+	hardenedH3 := hardenAntigravityRequestForTest(t, bodyH3, "gemini-4-hydrogen")
+	if err := json.Unmarshal(hardenedH3, &m); err != nil {
+		t.Fatalf("unmarshal H3: %v", err)
+	}
+	gcH3 := m["generationConfig"].(map[string]any)
+	if got := gcH3["maxOutputTokens"].(float64); got != 1048576 {
+		t.Errorf("Hydrogen 1.2M request clamped to %v, want 1048576", got)
 	}
 }
 

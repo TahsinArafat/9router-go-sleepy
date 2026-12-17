@@ -10,6 +10,8 @@
 
 **Connect Claude Code, Cursor, Antigravity, Codex, Gemini, OpenCode, Cline, OpenClaw... to 150+ AI providers & 1000+ models — no Node.js needed at runtime.**
 
+> **Provider and model counts are computed, not typed by hand:** `go run ./scripts/count-catalog` prints the current numbers straight from the catalog in `internal/providers`. Full documentation: [**9router-go Wiki**](https://luqman-v1.github.io/9router-go/) (`?q=` search on every page).
+
 [![CI](https://github.com/luqman-v1/9router-go/actions/workflows/ci.yml/badge.svg)](https://github.com/luqman-v1/9router-go/actions/workflows/ci.yml)
 [![Release](https://github.com/luqman-v1/9router-go/actions/workflows/release.yml/badge.svg)](https://github.com/luqman-v1/9router-go/actions/workflows/release.yml)
 [![GitHub release](https://img.shields.io/github/v/release/luqman-v1/9router-go)](https://github.com/luqman-v1/9router-go/releases/latest)
@@ -17,7 +19,7 @@
 [![GitHub All Releases](https://img.shields.io/github/downloads/luqman-v1/9router-go/total.svg)](https://github.com/luqman-v1/9router-go/releases)
 [![Telegram](https://img.shields.io/badge/Telegram-Join%20Group-26A5E1?logo=telegram&logoColor=white)](https://luqman-v1.github.io/9router-go/tg)
 
-[🚀 Quick Start](#-quick-start) • [💡 Features](#-key-features) • [⚙️ Setup](#-setup-guide) • [🔄 Share DB with 9Router](#-sharing-a-database-with-9router) • [🌐 Upstream](https://github.com/decolua/9router)
+[📚 Docs](https://luqman-v1.github.io/9router-go/) • [🚀 Quick Start](#-quick-start) • [💡 Features](#-key-features) • [⚙️ Setup](#-setup-guide) • [🔄 Share DB with 9Router](#-sharing-a-database-with-9router) • [🌐 Upstream](https://github.com/decolua/9router)
 
 </div>
 
@@ -114,8 +116,17 @@ irm https://raw.githubusercontent.com/luqman-v1/9router-go/main/install.ps1 | ie
 9router-go status         # is it running? (pid, dashboard, log)
 9router-go restart        # replace the running daemon
 9router-go logs -n 100    # tail the background log
+9router-go doctor         # why is it not reachable? port, pid, data dir, db
 9router-go stop           # stop it
 ```
+
+`doctor` is the diagnostic for a gateway that will not answer. `status` tells
+you whether a daemon is alive; `doctor` tells you *why* it is not, checking the
+resolved port, the pid claim, whether the listening socket belongs to the
+gateway or a foreign process, the data directory's writability, the database
+file, and a failed-bind marker in the run log. Each failing line names the
+platform command that fixes it (`netstat`/`taskkill` on Windows, `lsof`/`kill`
+elsewhere). `--port` diagnoses an address other than the one `PORT` resolves.
 
 The detached process records itself in `DATA_DIR/run/gateway.pid` and writes its
 output to `DATA_DIR/run/gateway.log`. A second `start` while one is running
@@ -187,11 +198,20 @@ docker run -d --name 9router-go --restart unless-stopped \
 
 - 🖥️ Native Svelte 5 dashboard: providers, OAuth, combos, proxy pools, API keys, usage, quota, settings, plans, per-entry sidebar visibility
 - 💱 Cost display in USD, IDR, EUR and ten more currencies — editable rate table, dual display, one-click refresh from a public provider
-- 🔌 OpenAI Chat, Claude Messages, Gemini, Ollama-compatible, Responses, embeddings, media, search, web tools
+- 🔌 OpenAI Chat, Claude Messages, Gemini, Ollama-compatible, Responses, embeddings, media, search, web tools, rerank
 - 🔁 Combos with fallback, round-robin, sticky routing, fusion, capability-aware reordering
 - 👥 Per-provider executors, OAuth refresh, reactive 401 retry
 - 📡 Live usage + console-log SSE streams, stall detection
+- 🩺 Per-model circuit breakers: a model that keeps failing sits out its cooldown while the rest of its provider keeps serving — a provider outage never parks the whole model list, and one throttled account never parks a model the others serve fine. See the **Model Breakers** page, or [Advanced Features](wiki/advanced-features.html)
 - 💾 SQLite WAL persistence, outbound proxy support, self-update, MITM commands, Docker, cross-compilation
+- 💰 Per-key budget enforcement (USD + tokens, four periods, hard cutoff) and `/api/usage/export` — from [new-api](wiki/new-api-ports.md)
+- 🧪 Dashboard Playground: a streaming, multi-turn conversation through the engine's own dispatch, with no engine key — attributed to a picked key, budget and allowlist enforced, nothing persisted (inspired by [new-api](wiki/new-api-ports.md))
+- 📡 Uptime heartbeat (Push-Monitor / Uptime Kuma) — from [new-api](wiki/new-api-ports.md)
+- 🔀 Vertex `v1beta1` per-connection switch, and an optional HTTP/2 PING health check for idle upstream connections — from [new-api](wiki/new-api-ports.md)
+- 🚦 Rate ceilings per key — RPM/TPM/RPH/RPD/concurrency with a FIFO queue — plus a per-client-IP gate checked before every key window, so a caller holding or minting many keys cannot escape the host ceiling
+- 🧭 Connection strategies: failover, round-robin, sticky and **least-busy** (the key with the fewest turns in flight goes next), plus per-custom-provider capacity limits — RPM/TPM/concurrency, a FIFO queue timeout, a lifetime token quota and a contract expiry — and a sparse per-model capability override that leaves an untouched field on detection
+- 📅 Usage periods from one hour to sixty days **and month-to-date**, with the Claude and Codex seat tier and its lapse date in the quota tracker
+- ⏱️ Optional end-to-end request timeout (`totalRequestTimeoutMs`, off by default) to reclaim a hung upstream without cutting a slow reasoning stream
 
 For sequential combo routing, set **Model response timeout** in seconds (decimals
 such as `5.3` are fine) in the combo's Edit dialog, or from the compact field on the
@@ -369,6 +389,7 @@ For Claude Messages clients: `ANTHROPIC_BASE_URL=http://localhost:20130/v1`.
 | `PPROF_ENABLED` | `false` | Expose `/debug/pprof/*` (keep off on untrusted networks) |
 | `TRUST_PROXY` / `TRUST_CLOUDFLARE` | unset | Trust forwarded client-IP headers |
 | `TRUSTED_PROXIES` | unset | CIDR list of the reverse proxies whose forwarded client-IP headers are trusted |
+| `MAX_JSON_BODY_SIZE_MB` | `10` | Request body ceiling for JSON APIs (`/v1/responses`, `/v1/chat/completions`, …), whole MiB from `1` to `1024`. Raise it (e.g. `64`) for long Codex / Claude Code sessions with images or large tool outputs; bodies are buffered in memory, so each in-flight request may hold up to this much. An invalid value fails startup. Media uploads keep their own `128` MiB ceiling unless this is higher |
 | `GEMINI_WEB_ROTATION` | `on` | Renew the Gemini Web session cookie in the background (see below) |
 
 #### Gemini Web session renewal
@@ -435,6 +456,7 @@ POST /v1/images/edits           Image editing
 POST /v1/videos/generations     Video generation
 POST /v1/audio/speech           Text to speech
 POST /v1/audio/transcriptions   Speech to text
+POST /v1/audio/translations   Speech translation
 POST /v1/search                 Web search
 GET  /api/usage/stream          Live usage SSE
 GET  /health                    Liveness
@@ -484,6 +506,8 @@ Repository references:
 ## Credits
 
 - [9Router](https://github.com/decolua/9router) — original Next.js gateway & dashboard this Go port preserves compatibility with
+- [9Router Pro](https://github.com/giienew/9router-pro) — community edition; its per-model circuit breaker is ported here ([what was ported](wiki/advanced-features.html))
+- [arewedaks/9router-go](https://github.com/arewedaks/9router-go) · [mydisha/keirouter](https://github.com/mydisha/keirouter) — sources of the ported features listed in [Advanced Features](wiki/advanced-features.html)
 
 ## 📄 License
 

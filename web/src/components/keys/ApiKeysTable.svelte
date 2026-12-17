@@ -10,8 +10,10 @@
   the verbs used constantly and hiding them behind a menu made the common path
   slower. The menu holds the verbs that are occasional or destructive.
 
-  A key's policy modal now also renames the key, so editing a key is one dialog
-  rather than a rename field in the table plus a separate policy dialog.
+  A key's policy modal renames the key; the note the operator leaves on it is
+  edited from its own dialog (#2626) so the free-text does not share a screen
+  with the rate limits. Both save through the same partial PUT, and the list
+  shows the note under the key it belongs to.
 -->
 <script lang="ts">
   import { onDestroy } from 'svelte'
@@ -20,9 +22,25 @@
   import { notifications } from '../../lib/notifications'
   import { copyToClipboard } from '../../lib/clipboard'
   import Card from '../../lib/ui/Card.svelte'
+  import Modal from '../../lib/ui/Modal.svelte'
+  import Button from '../../lib/ui/Button.svelte'
   import Menu from '../../lib/ui/Menu.svelte'
   import MenuItem from '../../lib/ui/MenuItem.svelte'
   import ApiKeyPolicyModal from './ApiKeyPolicyModal.svelte'
+  import {
+    API_KEY_NAME_MAX,
+    API_KEY_NOTE_MAX,
+    compactTokens,
+    dateValue,
+    isActive,
+    isRevealable,
+    keyEditPayload,
+    keyLabel,
+    keyNote,
+    maskSecret,
+    policyBadges,
+    secretOf,
+  } from './keyPresentation'
   import {
     batchSummary,
     isBatchBusy,
@@ -45,6 +63,12 @@
   let expandedIds = $state<Set<string>>(new Set())
   let copiedId = $state<string | null>(null)
   let policyKey = $state<APIKey | null>(null)
+  // The name/note edit dialog (#2626). The policy modal edits the governance
+  // fields; this one edits the two labels the list itself renders, through the
+  // same PUT /api/keys/{id} path — there is no second route to keep in sync.
+  let editKey = $state<APIKey | null>(null)
+  let editName = $state('')
+  let editNote = $state('')
   let busyId = $state<string | null>(null)
   let selectedIds = $state<string[]>([])
   let batchBusy = $state(false)
@@ -186,19 +210,6 @@
     const chromeW = 22 * 2 + 1.5 * 2 + 10 + 1 + 4
     return `${Math.ceil(textW + chromeW)}px`
   })
-  // The full secret, when the server had one to give. Empty for a caller
-  // authenticated with an engine client key, and for rows minted before #199
-  // whose plaintext was hashed away — both fall back to keyDisplay, and the
-  // reveal button is hidden rather than shown disabled, because there is
-  // nothing behind it.
-  function secretOf(k: APIKey): string {
-    return k.key || ''
-  }
-
-  function isRevealable(k: APIKey): boolean {
-    return secretOf(k) !== ''
-  }
-
   // What the cell renders. Revealed, it is the plaintext; hidden, it is the
   // row's own mask, so a hidden cell never renders a usable credential.
   function renderedKey(k: APIKey): string {
@@ -225,34 +236,6 @@
       return
     }
     await copy(secret, k.id)
-  }
-
-  // The mask keeps the secret's exact length.
-  //
-  // It used to collapse everything between the first six and last four
-  // characters into a fixed run of six bullets, which told the reader two
-  // things it had no business knowing: that the secret was longer than ten
-  // characters, and roughly how much longer. A mask whose length tracks the
-  // thing it hides is not a mask — it is a length oracle.
-  //
-  // Keeping the count also keeps the row from reflowing: a revealed secret and
-  // its mask occupy the same width, so the chip neither grows nor shrinks and
-  // the buttons beside it stay put.
-  //
-  // The first and last few characters stay visible because that is how an
-  // operator tells one key from another in a list without revealing anything —
-  // `sk-4ff…` against `sk-fa5…` is enough to recognise the row they want.
-  function maskSecret(value: string): string {
-    if (!value) return ''
-    if (value.length <= 10) return value
-    const head = value.slice(0, 6)
-    const tail = value.slice(-4)
-    const middle = value.length - head.length - tail.length
-    return head + '•'.repeat(middle) + tail
-  }
-
-  function keyLabel(k: APIKey): string {
-    return k.name || k.keyDisplay || k.id
   }
 
   // Revealing a secret is temporary. An operator reveals a key to read it or
@@ -316,70 +299,6 @@
     }, 2000)
   }
 
-  // A sortable age for a key. An unparseable or missing date becomes 0 so it
-  // sorts to the bottom of "newest first" instead of the top — an unknown age
-  // is not the most recent thing.
-  function dateValue(k: APIKey): number {
-    if (!k.createdAt) return 0
-    const t = new Date(k.createdAt).getTime()
-    return Number.isNaN(t) ? 0 : t
-  }
-  function isActive(k: APIKey): boolean {
-    return k.isActive === 1
-  }
-
-  function isExpired(k: APIKey): boolean {
-    if (!k.expiresAt) return false
-    const parsed = new Date(k.expiresAt)
-    return !Number.isNaN(parsed.getTime()) && parsed.getTime() < Date.now()
-  }
-
-  // Tokens are shown compactly: a budget is read as a scale ("12.3k of 250k"),
-  // not as a seven-digit number the eye has to parse.
-  //
-  // The billions tier exists because a budget may be written in billions
-  // ("1.5B"), and reading that back as "1500.0M" would not match the number the
-  // operator typed.
-  function compactTokens(n: number): string {
-    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
-    return String(n)
-  }
-
-  // Status, policy and creation date share one multi-line cell rather than
-  // three columns: an operator reads them as facts about the same key, and the
-  // separate columns made the table wider than the row content justified.
-  function policyBadges(k: APIKey): { label: string; tone: 'info' | 'danger' }[] {
-    const badges: { label: string; tone: 'info' | 'danger' }[] = []
-    if ((k.rateLimitRpm ?? 0) > 0) badges.push({ label: `${k.rateLimitRpm}/min`, tone: 'info' })
-    if ((k.rateLimitTpm ?? 0) > 0) {
-      badges.push({ label: `${(k.rateLimitTpm ?? 0).toLocaleString()} tok/min`, tone: 'info' })
-    }
-    if ((k.rateLimitConcurrency ?? 0) > 0) {
-      badges.push({ label: `${(k.rateLimitConcurrency ?? 0).toLocaleString()} conc`, tone: 'info' })
-    }
-    // The spent side travels with the ceiling (#365): a badge naming only the
-    // limit leaves an operator unable to tell a key at 2% of its budget from one
-    // that is already refusing traffic, and exhausted reads as danger.
-    if ((k.tokenQuota ?? 0) > 0) {
-      const quota = k.tokenQuota ?? 0
-      const used = k.usedTokens ?? 0
-      badges.push({
-        label: `${compactTokens(used)} / ${compactTokens(quota)} tok`,
-        tone: used >= quota ? 'danger' : 'info',
-      })
-    }
-    // The context ceiling is a different axis from the spend ceiling, so it
-    // gets its own badge: "128K ctx" cannot be mistaken for a budget.
-    if ((k.contextLimit ?? 0) > 0) {
-      badges.push({ label: `${compactTokens(k.contextLimit ?? 0)} ctx`, tone: 'info' })
-    }
-    if ((k.expiresAt ?? '') !== '') {
-      badges.push({ label: isExpired(k) ? 'expired' : 'expires', tone: isExpired(k) ? 'danger' : 'info' })
-    }
-    return badges
-  }
 
   // Clearing a spent budget is the recoverable direction — the usage history
   // stays, the key just stops being charged for it — so it runs without a
@@ -433,6 +352,29 @@
       await api.deleteApiKey(k.id)
       onRefresh?.()
     })
+  }
+
+  function handleEditKey(k: APIKey) {
+    editKey = k
+    editName = k.name ?? ''
+    editNote = k.note ?? ''
+  }
+
+  // Saves the key's display metadata through the policy PUT. The partial body
+  // leaves every governance column alone; the list is stale until the parent
+  // re-reads it, so the dialog closes and a refresh follows. A refused save
+  // keeps the dialog open with the server's message, so nothing the operator
+  // typed is lost to a 400.
+  async function handleSaveKeyEdit() {
+    if (!editKey || editName.trim() === '') return
+    const target = editKey
+    try {
+      await api.updateApiKeyPolicy(target.id, keyEditPayload(editName, editNote))
+      editKey = null
+      onRefresh?.()
+    } catch (err) {
+      notifications.error(err instanceof Error ? err.message : String(err))
+    }
   }
 
 
@@ -735,7 +677,8 @@
         {fullWidth}
         minWidth="13rem"
       >
-        <MenuItem label="Edit key &amp; policy" icon="tune" onSelect={() => (policyKey = k)} />
+        <MenuItem label="Edit name & note" icon="edit" onSelect={() => handleEditKey(k)} />
+        <MenuItem label="Edit key & policy" icon="tune" onSelect={() => (policyKey = k)} />
         <MenuItem
           label="Regenerate secret"
           icon="autorenew"
@@ -970,8 +913,18 @@
               onchange={() => (selectedIds = toggleOne(selectedIds, k.id))}
               class="size-3.5 shrink-0 rounded border-border/60 accent-[var(--primary)] cursor-pointer"
             />
-            <span class="min-w-0 flex-1 text-sm font-semibold text-text-main truncate">
-              {k.name || 'Client Token'}
+            <span class="min-w-0 flex-1 flex flex-col">
+              <span class="text-sm font-semibold text-text-main truncate">
+                {k.name || 'Client Token'}
+              </span>
+              <!-- The note lives under the name it annotates, on both layouts.
+                   A whitespace-only note renders nothing rather than a blank
+                   line, and the full text is the cell's tooltip. -->
+              {#if keyNote(k)}
+                <span class="max-w-[180px] truncate text-[11px] text-text-muted" title={keyNote(k)}>
+                  {keyNote(k)}
+                </span>
+              {/if}
             </span>
             <!-- KeiRouter's StatusPill: a bare dot plus a label, not a filled
                  badge. A paused key reads at a glance without spending a
@@ -1075,6 +1028,13 @@
                   </p>
                   {@render statusCell(k)}
                 </div>
+                <!-- The note under the key it annotates. The full text is the
+                     cell's tooltip; a whitespace-only note renders nothing. -->
+                {#if keyNote(k)}
+                  <p class="mt-1 max-w-[220px] truncate text-[11px] text-text-muted" title={keyNote(k)}>
+                    {keyNote(k)}
+                  </p>
+                {/if}
               </td>
               <td class="py-3 px-3">
                 {@render secretCell(k, tokenChipWidth)}
@@ -1110,4 +1070,43 @@
       onRefresh?.()
     }}
   />
+{/if}
+
+{#if editKey}
+  <!-- Edit API Key (#2626): the name and the free-text note the list renders.
+       The governance columns stay in the policy modal, and this saves through
+       the same partial PUT — an omitted field would be left stored, so the
+       note is always sent, empty string included. -->
+  <Modal isOpen={!!editKey} title="Edit API Key" onClose={() => (editKey = null)}>
+    <div class="flex flex-col gap-4">
+      <div class="flex flex-col gap-1.5">
+        <label class="text-sm font-medium text-text-main" for="key-name">Key Name</label>
+        <input
+          id="key-name"
+          bind:value={editName}
+          placeholder="Production Key"
+          maxlength={API_KEY_NAME_MAX}
+          class="w-full py-2.5 px-3 text-sm text-text-main bg-surface-2 rounded-[10px] border border-transparent placeholder:text-text-muted/70 focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500/40 transition-all duration-150 ease-out"
+        />
+      </div>
+      <div class="flex flex-col gap-1.5">
+        <label class="text-sm font-medium text-text-main" for="key-note">Note</label>
+        <textarea
+          id="key-note"
+          bind:value={editNote}
+          rows="3"
+          maxlength={API_KEY_NOTE_MAX}
+          placeholder="What is this key used for?"
+          class="w-full bg-surface-2 border border-border rounded-lg px-3 py-2 text-sm text-text-main placeholder:text-text-muted/70 focus:outline-none focus:border-brand-500/40 resize-y"
+        ></textarea>
+        <p class="text-xs text-text-muted">{editNote.length}/{API_KEY_NOTE_MAX}</p>
+      </div>
+      <div class="flex gap-2">
+        <Button variant="primary" fullWidth disabled={editName.trim() === ''} onclick={handleSaveKeyEdit}>
+          Save
+        </Button>
+        <Button variant="ghost" fullWidth onclick={() => (editKey = null)}>Cancel</Button>
+      </div>
+    </div>
+  </Modal>
 {/if}

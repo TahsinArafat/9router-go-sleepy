@@ -3,12 +3,43 @@ package semanticcache
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"9router/proxy/internal/log"
 )
 
-// storedAtFormat is a fixed-width RFC3339 with nanoseconds. TTL expiry is
+// cacheTablePresent reports whether the semantic cache table exists, so a
+// failed hydration can tell "nothing to load yet" from "the table is there and
+// unreadable". It asks the catalog instead of matching the driver's message
+// (§4.E): an error string is not a contract, and a reworded one would silently
+// suppress a real failure.
+//
+// Both engines are covered without importing the schema layer, which would
+// make this package depend on its own consumer: the SQLite catalog answers on
+// SQLite, and the PostgreSQL catalog answers on PostgreSQL. An engine that
+// answers neither counts as present, because the safe default is to report the
+// hydration error rather than swallow it.
+func cacheTablePresent(ctx context.Context, db *sql.DB) bool {
+	const table = "semanticCacheEntries"
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&count); err == nil {
+		return count > 0
+	}
+	var name string
+	switch err := db.QueryRowContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_name = $1 LIMIT 1`, table).Scan(&name); {
+	case err == nil:
+		return true
+	case errors.Is(err, sql.ErrNoRows):
+		return false
+	default:
+		return true
+	}
+}
+
 // evaluated in SQL (`WHERE storedAt < ?` / `WHERE storedAt >= ?`), so the
 // comparison is a string compare on the stored text: plain time.RFC3339
 // truncates to whole seconds, which makes every row written in the same second
@@ -54,7 +85,21 @@ func NewPersistentStore(db *sql.DB, maxEntries int, ttl time.Duration) *Persiste
 		ttl:         ttl,
 		stopJanitor: make(chan struct{}),
 	}
-	_ = store.Hydrate(context.Background())
+	// A failed hydration used to be discarded here with `_ =`, so an unreadable
+	// cache table booted a gateway whose semantic cache silently served nothing
+	// while reporting itself healthy. The cache still starts — a warm cache is an
+	// optimization, not a precondition for routing — but the operator can now
+	// see why every request is a miss.
+	//
+	// An absent table is not that failure: this store is built against a
+	// repository before its schema is ensured in some paths, and a fresh install
+	// has no table yet, so "starting cold" is the normal state there — the same
+	// condition Put and Delete already tolerate, and reporting it would blame a
+	// healthy gateway on every boot. Existence is asked of the catalog rather
+	// than inferred from the message text (§4.E).
+	if err := store.Hydrate(context.Background()); err != nil && cacheTablePresent(context.Background(), db) {
+		log.Warn("semantic-cache", "hydrate from disk failed; starting cold", "error", err)
+	}
 	if ttl > 0 {
 		store.startJanitor(1 * time.Hour)
 	}
@@ -114,7 +159,7 @@ FROM semanticCacheEntries`
 	if err != nil {
 		return fmt.Errorf("PersistentLRUStore.Hydrate: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	for rows.Next() {
 		var (
@@ -122,21 +167,25 @@ FROM semanticCacheEntries`
 			body                                 []byte
 			hitCount, tokensSaved                int64
 		)
-		if err := rows.Scan(&key, &model, &body, &contentType, &storedAtStr, &hitCount, &tokensSaved); err == nil {
-			storedAt, ok := parseStoredAt(storedAtStr)
-			if !ok {
-				storedAt = time.Now()
-			}
-			_ = p.lru.Put(ctx, key, Entry{
-				Key:          key,
-				Model:        model,
-				ResponseBody: body,
-				ContentType:  contentType,
-				StoredAt:     storedAt,
-				HitCount:     hitCount,
-				TokensSaved:  tokensSaved,
-			})
+		if err := rows.Scan(&key, &model, &body, &contentType, &storedAtStr, &hitCount, &tokensSaved); err != nil {
+			return fmt.Errorf("PersistentLRUStore.Hydrate scan: %w", err)
 		}
+		storedAt, ok := parseStoredAt(storedAtStr)
+		if !ok {
+			storedAt = time.Now()
+		}
+		_ = p.lru.Put(ctx, key, Entry{
+			Key:          key,
+			Model:        model,
+			ResponseBody: body,
+			ContentType:  contentType,
+			StoredAt:     storedAt,
+			HitCount:     hitCount,
+			TokensSaved:  tokensSaved,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("PersistentLRUStore.Hydrate rows: %w", err)
 	}
 	return nil
 }
@@ -214,31 +263,41 @@ func (p *PersistentLRUStore) InvalidateByModel(ctx context.Context, model string
 }
 
 // InvalidateByModelAndPrefix deletes matching entries in both memory and SQLite.
-// The in-memory LRU filter matches the model case-insensitively; the SQLite
-// delete matches it exactly (case-sensitive), so on a case-mismatched request
-// the in-memory entry and its disk row are removed by different predicates. The
-// prefix matches any key whose stored key starts with keyPrefix (keys are hex
-// digests, so no LIKE escaping is needed). An empty model with a non-empty
-// prefix matches all models with that key prefix; an empty prefix drops the
-// key predicate.
+// The in-memory LRU filter matches the model case-insensitively and the SQLite
+// delete now does too, so the endpoint cannot report a removal while the disk
+// row survives Hydrate and resurrects the invalidated entry on the next boot.
+// The prefix is treated as a literal string, not a SQL pattern: `%` and `_`
+// in an operator-supplied prefix must not widen the delete.
+// An empty model with a non-empty prefix matches all models with that key
+// prefix; an empty prefix drops the key predicate.
 func (p *PersistentLRUStore) InvalidateByModelAndPrefix(ctx context.Context, model, keyPrefix string) int {
 	count := p.lru.InvalidateByModelAndPrefix(ctx, model, keyPrefix)
 	if p.db != nil {
 		query := `DELETE FROM semanticCacheEntries`
 		args := []any{}
 		if model != "" && keyPrefix != "" {
-			query = `DELETE FROM semanticCacheEntries WHERE model = ? AND key LIKE ?`
-			args = []any{model, keyPrefix + "%"}
+			query = `DELETE FROM semanticCacheEntries WHERE lower(model) = lower(?) AND key LIKE ? ESCAPE '\'`
+			args = []any{model, likePrefixPattern(keyPrefix)}
 		} else if model != "" {
-			query = `DELETE FROM semanticCacheEntries WHERE model = ?`
+			query = `DELETE FROM semanticCacheEntries WHERE lower(model) = lower(?)`
 			args = []any{model}
 		} else if keyPrefix != "" {
-			query = `DELETE FROM semanticCacheEntries WHERE key LIKE ?`
-			args = []any{keyPrefix + "%"}
+			query = `DELETE FROM semanticCacheEntries WHERE key LIKE ? ESCAPE '\'`
+			args = []any{likePrefixPattern(keyPrefix)}
 		}
 		_, _ = p.db.ExecContext(ctx, query, args...)
 	}
 	return count
+}
+
+// likePrefixPattern turns an operator-supplied prefix into a LIKE pattern that
+// matches exactly that literal prefix. The escape character is escaped first,
+// then SQL's wildcards, so `ab_` deletes `ab_1` and never `abc1`.
+func likePrefixPattern(prefix string) string {
+	escaped := strings.ReplaceAll(prefix, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `%`, `\%`)
+	escaped = strings.ReplaceAll(escaped, `_`, `\_`)
+	return escaped + `%`
 }
 
 // InvalidateOlderThan deletes expired entries in both memory and SQLite.

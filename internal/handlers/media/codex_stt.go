@@ -283,7 +283,7 @@ func (h *MediaHandler) postCodexTranscribe(ctx context.Context, connData *chat.C
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	httpReq.Header.Set("ChatGPT-Account-Id", accountID)
-	httpReq.Header.Set("User-Agent", providers.CodexCLIUserAgent)
+	httpReq.Header.Set("User-Agent", func() string { ua, _ := providers.CodexIdentityHeaders(); return ua }())
 	httpReq.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
 	httpReq.Header.Set("Content-Length", fmt.Sprint(body.Len()))
 
@@ -323,9 +323,9 @@ func (h *MediaHandler) lockCodexSTTAccount(r *http.Request, status int, respBody
 	if handlerutil.IsProbeContext(r.Context()) {
 		return
 	}
-	if classification := providers.ClassifyError(status, string(respBody), h.Repo.GetConnectionBackoffLevel(conn.ID), respBody); classification.ShouldFallback {
+	if classification := providers.ClassifyError(status, string(respBody), h.Repo.GetConnectionBackoffLevel(r.Context(), conn.ID), respBody); classification.ShouldFallback {
 		cooldownSec := max(classification.CooldownMs/1000, 1)
-		_ = h.Repo.LockConnectionModel(conn.ID, codexSTTModel, cooldownSec, classification.NewBackoffLevel)
+		_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, codexSTTModel, cooldownSec, classification.NewBackoffLevel)
 	}
 }
 

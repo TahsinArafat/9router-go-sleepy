@@ -137,11 +137,8 @@ jobs:
           bun install --frozen-lockfile
           bun run build
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.4"
-          cache: true
+      - name: Set up Go (pinned by go.mod toolchain)
+        uses: ./.github/actions/setup-go-pinned
 
       - name: Warm the module cache (retried)
         run: |
@@ -329,6 +326,10 @@ jobs:
           images: ${{ env.REGISTRY_IMAGE }}
           tags: ${{ needs.channel.outputs.docker_tags }}
 
+      - name: Resolve pinned Go version from go.mod
+        id: goversion
+        run: echo "go-version=$(bash scripts/go-version.sh)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
@@ -337,6 +338,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GO_VERSION=${{ steps.goversion.outputs.go-version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -371,3 +374,29 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
+
+  # One reusable workflow owns the org-wide fan-out, so the loop exists in one
+  # place: `dispatch-org.yml` asks the org API for the repositories instead of
+  # naming them, so a repository added to `9router-go` starts receiving releases
+  # without a change here — and a maintainer can re-drive the whole org, or one
+  # channel, by hand from that same workflow.
+  #
+  # It is not `continue-on-error`: a reusable workflow job cannot carry that key,
+  # and a dispatch failure here is already non-fatal for the release, because
+  # every artifact is published before this job starts.
+  #
+  # A dispatch needs a receiver. GitHub answers 204 No Content (not 404) for a
+  # repository with no matching `repository_dispatch` subscriber and starts
+  # nothing, so the reusable workflow prints that per repository rather than
+  # reporting a build it did not start.
+  dispatch:
+    name: Dispatch to the org
+    needs: [binaries, docker]
+    # `!cancelled()`, not the implicit success(): the release exists even when
+    # the notification job failed, and the receivers still need to hear about it.
+    # Only a tag push is a release; a manual run of this workflow has no tag.
+    if: ${{ !cancelled() && github.ref_type == 'tag' }}
+    uses: ./.github/workflows/dispatch-org.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit

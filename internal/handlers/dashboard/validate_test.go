@@ -3,12 +3,15 @@ package dashboard
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -22,9 +25,14 @@ type capturedProbe struct {
 
 // withProbeStub replaces validateProbeDo for the duration of a test and records
 // every probe. respond maps (call index, probe) to a status / body / error.
+// The probe may run concurrently (live catalogues fan out to several feeds),
+// so recording is mutex-guarded and the call index handed to respond is the
+// index under that lock; readers observe the slice only after the handler
+// returned, by which point every probe has joined.
 func withProbeStub(t *testing.T, respond func(call int, p capturedProbe) (int, []byte, error)) *[]capturedProbe {
 	t.Helper()
 	orig := validateProbeDo
+	var mu sync.Mutex
 	var calls []capturedProbe
 	validateProbeDo = func(_ context.Context, method, rawURL string, headers map[string]string, body []byte) (int, []byte, error) {
 		h := http.Header{}
@@ -32,8 +40,11 @@ func withProbeStub(t *testing.T, respond func(call int, p capturedProbe) (int, [
 			h.Set(k, v)
 		}
 		p := capturedProbe{method: method, url: rawURL, headers: h, body: string(body)}
+		mu.Lock()
 		calls = append(calls, p)
-		return respond(len(calls)-1, p)
+		idx := len(calls) - 1
+		mu.Unlock()
+		return respond(idx, p)
 	}
 	t.Cleanup(func() { validateProbeDo = orig })
 	return &calls
@@ -931,6 +942,29 @@ func TestHandleValidateProvider_OpencodeSuccess(t *testing.T) {
 	}
 }
 
+func TestHandleValidateProvider_OpencodeGoSendsSessionHeader(t *testing.T) {
+	calls := withProbeStub(t, func(call int, p capturedProbe) (int, []byte, error) {
+		return http.StatusOK, []byte(`data: {"choices":[{"delta":{"content":"Hello!"}}]}\n\n`), nil
+	})
+
+	rec, out := postValidate(t, `{"provider":"opencode-go","apiKey":"sk-test"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("expected 1 probe, got %d", len(*calls))
+	}
+	p := (*calls)[0]
+	sum := sha256.Sum256([]byte("sk-test"))
+	want := "validate-" + hex.EncodeToString(sum[:])[:16]
+	if got := p.headers.Get("x-opencode-session"); got != want {
+		t.Errorf("x-opencode-session = %q, want %q", got, want)
+	}
+	if out["valid"] != true {
+		t.Errorf("expected valid=true, got %v", out["valid"])
+	}
+}
+
 func TestHandleValidateProvider_OpencodeQuotaLimit(t *testing.T) {
 	errMsg := "Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"
 	withProbeStub(t, func(call int, p capturedProbe) (int, []byte, error) {
@@ -1034,5 +1068,30 @@ func TestHandleValidateProvider_DeepRelayInvalidKey(t *testing.T) {
 	}
 	if out["error"] != "Invalid API key" {
 		t.Errorf("expected 'Invalid API key', got %v", out["error"])
+	}
+}
+
+// --- qoder-team (Teams) ---
+
+// A Teams PAT must run the same chain as qoder-cn but against the CN hosts:
+// exchange on openapi.qoder.com.cn, then the CN gateway's model list.
+func TestHandleValidateProvider_QoderTeamUsesCNHosts(t *testing.T) {
+	calls := qoderProbeStub(t, http.StatusOK, `{"chat":[{"key":"auto","enable":true}]}`)
+
+	rec, out := postValidate(t, `{"provider":"qoder-team","apiKey":"pt-team-token"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if out["valid"] != true {
+		t.Fatalf("expected valid=true, got %v (%v)", out["valid"], out["error"])
+	}
+	if len(*calls) != 3 {
+		t.Fatalf("expected exchange + userinfo + model list, got %d: %+v", len(*calls), *calls)
+	}
+	if got := (*calls)[0].url; got != "https://openapi.qoder.com.cn/api/v1/jobToken/exchange" {
+		t.Errorf("exchange url = %q", got)
+	}
+	if got := (*calls)[2].url; got != "https://gateway.qoder.com.cn/algo/api/v2/model/list" {
+		t.Errorf("model list url = %q", got)
 	}
 }

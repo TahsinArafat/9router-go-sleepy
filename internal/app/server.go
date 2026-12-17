@@ -19,6 +19,7 @@ import (
 	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/handlers/dashboard"
 	"9router/proxy/internal/headroom"
+	"9router/proxy/internal/healthz"
 	"9router/proxy/internal/minimaxcheckin"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
@@ -119,6 +120,10 @@ func ProvideServer(p ServerParams) *http.Server {
 
 			catalogPath := filepath.Join(filepath.Dir(p.Config.DatabasePath), "model-catalog.json")
 			providers.StartBackgroundCatalogSync(shutdown.Context(), nil, catalogPath)
+			// Per-model capability overrides: the same install pattern as the
+			// synced catalog, because internal/providers must stay DB-free.
+			// Until this runs, capability resolution is detection alone.
+			installModelCapsOverrideLoader(p.Repo)
 			// The preset library's auto-sync: one pass shortly after boot, then
 			// hourly, over the GitHub collections the operator follows. It is
 			// one worker per process, shared by the endpoints and this loop, so
@@ -129,6 +134,10 @@ func ProvideServer(p ServerParams) *http.Server {
 			startQoderCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
 			// Claim MiniMax Code daily check-in credits on the same cadence.
 			startMiniMaxCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())
+			// AutoClaw has no background loop by design: its daily claim is
+			// operator-triggered from the Quota Tracker (POST
+			// /api/autoclaw/checkins/{connectionId}), so no client polling
+			// pattern a WAF could flag as bot traffic accumulates here.
 			db.StartRetentionLoop(shutdown.Context(), p.Repo, db.DefaultRequestDetailRetention)
 			// The Gemini Web session cookie is renewed by the site every few
 			// minutes, and the renewed value is what keeps a signed-in
@@ -137,8 +146,22 @@ func ProvideServer(p ServerParams) *http.Server {
 			executor.StartGeminiWebRotation(shutdown.Context(), p.Repo)
 			startAutoPingScheduler(shutdown.Context(), p.Repo, p.ChatHandler)
 			startModelHealthScheduler(shutdown.Context(), p.Repo, p.ChatHandler)
+			// Keep /v1/models warm before the first client and every 4 minutes
+			// after; a cold live feed on a slow upstream used to put 3-24s on
+			// that first request.
+			startLiveCatalogPrewarm(shutdown.Context(), p.Repo, p.ChatHandler)
+			startCLIVersionRefresh(shutdown.Context())
 			startUptimeHeartbeat(shutdown.Context(), p.Repo)
 			startHeadroomOnBoot(p.Repo, config.ResolveDataDir())
+			// The local health surface: a stall recorder that keeps /health
+			// honest, and a sweep over this machine's own provider nodes.
+			healthz.StartStallRecorder(shutdown.Context())
+			healthz.StartNodeSweep(shutdown.Context(), p.Repo)
+			// The expose tunnels are supervised for the life of the process:
+			// an enabled tunnel resumes on boot and recovers after sleep, a
+			// network change, or cloudflared exiting. The gates read the
+			// settings row per tick, so a dashboard toggle needs no call here.
+			startTunnelWatchdog(shutdown.Context(), p.Repo)
 			// free-pi's ad creatives are fetched in the background so the
 			// banner is already there when a connection page is opened. This
 			// warms the cache only — the impression is still fired by the
@@ -149,6 +172,10 @@ func ProvideServer(p ServerParams) *http.Server {
 			// It is started here rather than in a provider because it must run
 			// before the server accepts traffic but after the database is up.
 			stopAudit = startAuditTrail(p.Repo)
+			// One full database snapshot per calendar day while the operator
+			// leaves auto-backup on (it is on by default). The first pass runs
+			// at boot so a daily restart still keeps one per day.
+			dashboard.StartAutoBackupLoop(shutdown.Context(), p.Repo)
 
 			log.Printf("9router-go Proxy (%s) starting on port %d", updater.CurrentVersion, p.Config.Port)
 
@@ -226,13 +253,16 @@ func startAutoPingScheduler(ctx context.Context, repo *db.Repo, chatH *chat.Chat
 	if repo == nil || chatH == nil {
 		return
 	}
-
 	sched := schedule.NewScheduler(
 		schedule.ConfigSourceFromSettings(func() (map[string]any, error) {
 			return repo.GetSettingsRaw()
 		}),
 		schedule.PingFuncFromChat(chatH),
 	)
+	// Opt-in reactive auto-ping ("On reset"): the scheduler decides when a
+	// connection is due from the quota window it observes; the adapter reads
+	// that window through the connection's own scoped client.
+	sched.Reactive = dashboard.NewDashboardReactiveDeps(chatH)
 
 	go sched.Run(ctx)
 	log.Println("[autoping] scheduler started")

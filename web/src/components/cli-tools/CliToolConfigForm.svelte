@@ -14,6 +14,7 @@
     Wrench,
   } from 'lucide-svelte'
   import { copyToClipboard } from '../../lib/clipboard'
+  import PiModelsEditor from './PiModelsEditor.svelte'
   import {
     api,
     type APIKey,
@@ -56,7 +57,8 @@
   let customApiKey = $state('')
   let hasStoredApiKey = $state(false)
   let model = $state('')
-
+  let piModels = $state<any[]>([])
+  let piInitialEntries = $state<any[]>([])
   // Claude Code specific
   let tierSonnet = $state('')
   let tierOpus = $state('')
@@ -64,6 +66,7 @@
   let tierFable = $state('')
   let autoCompactWindow = $state('default')
   let customCompactWindow = $state('')
+  let compactModel = $state('')
 
   // Files info & available models
   let targetFiles = $state<Array<{ path: string; format: string; purpose: string }>>([])
@@ -84,6 +87,17 @@
       ? customApiKey.trim()
       : selectedApiKey.trim()
   )
+
+  // The gateway refuses a compact model it cannot use, so the form refuses it
+  // first rather than applying and erroring (upstream isValidClaudeCompactModel).
+  let compactModelError = $derived.by(() => {
+    const value = compactModel.trim()
+    if (value === '') return ''
+    if (value.length > 512 || value.includes(',')) return 'too long or contains a comma'
+    if (!/^[\x20-\x7E]+$/.test(value)) return 'must be printable ASCII'
+    if (value.replace(/\[1m\]$/i, '').trim() === '') return 'needs a model id'
+    return ''
+  })
 
   let manualApiKey = $derived(
     effectiveApiKey || (hasStoredApiKey ? 'stored-token' : apiKeys[0]?.key || 'your-9router-api-key')
@@ -148,6 +162,10 @@
         }
 
         model = cfg.model || ''
+        if (toolId === 'pi') {
+          const prov = (cfg as any)?.providers?.['9router'] || {}
+          piInitialEntries = Array.isArray(prov?.models) ? prov.models : []
+        }
         if (cfg.tiers) {
           tierSonnet = cfg.tiers.sonnet || ''
           tierOpus = cfg.tiers.opus || ''
@@ -166,6 +184,7 @@
         } else {
           autoCompactWindow = 'default'
         }
+        compactModel = cfg.compactModel || ''
       } else {
         baseUrl = localOrigin
         if (apiKeys[0]?.key) {
@@ -193,6 +212,9 @@
         baseUrl: url,
         model: model.trim(),
       }
+      if (toolId === 'pi' && piModels.length > 0) {
+        payload.models = piModels
+      }
       if (effectiveApiKey) {
         payload.apiKey = effectiveApiKey
       }
@@ -211,6 +233,10 @@
           payload.autoCompactWindow =
             autoCompactWindow === 'custom' ? customCompactWindow.trim() : autoCompactWindow
         }
+
+        // Always sent for Claude, so clearing the field removes the override
+        // instead of an absent field leaving the old one in place.
+        payload.compactModel = compactModel.trim()
       }
 
       const res = await api.applyCliToolSettings(toolId, payload)
@@ -264,6 +290,7 @@
         tierFable = ''
         autoCompactWindow = 'default'
         customCompactWindow = ''
+        compactModel = ''
         if (onStatusChange) onStatusChange()
       } else {
         message = { type: 'error', text: res.message || 'Failed to reset settings' }
@@ -519,6 +546,33 @@
             />
           </div>
 
+          <!-- Compact Model (Claude Code's compaction turns) -->
+          <div class="pt-2 border-t border-border/60 space-y-1">
+            <div class="text-xs font-medium text-text-main flex items-center justify-between">
+              <span>Compact Model</span>
+              <span class="text-[10px] font-mono text-text-subtle">ANTHROPIC_CUSTOM_HEADERS</span>
+            </div>
+            <input
+              type="text"
+              list="cli-tool-models-datalist"
+              bind:value={compactModel}
+              aria-invalid={compactModelError !== ''}
+              placeholder="Default (same as chat)"
+              class="w-full px-3 py-1.5 rounded-lg bg-surface border {compactModelError
+                ? 'border-error'
+                : 'border-border'} text-xs text-text-main font-mono focus:outline-none focus:border-brand-500"
+            />
+            {#if compactModelError !== ''}
+              <p class="text-[11px] text-error" role="alert">
+                Invalid compact model ({compactModelError}). Enter a model ID or combo name, or leave it empty for the default.
+              </p>
+            {:else if compactModel !== ''}
+              <p class="text-[11px] text-text-muted">
+                Claude Code sends conversation compaction to this model. Pick a trusted model with enough context; background precomputation is disabled while it is set.
+              </p>
+            {/if}
+          </div>
+
           <!-- Auto-Compact Window Setting -->
           <div class="pt-2 border-t border-border/60 space-y-2">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -587,6 +641,13 @@
             Select a combo or model ID configured in 9Router. Writes to the client's official config file.
           </p>
         </div>
+
+        {#if toolId === 'pi'}
+          <div class="p-3.5 rounded-xl bg-surface-2/70 border border-border/80 space-y-2">
+            <span class="text-xs font-bold text-text-main">Pi Models</span>
+            <PiModelsEditor initialEntries={piInitialEntries} onChange={(m) => (piModels = m)} />
+          </div>
+        {/if}
       {/if}
 
       <!-- Action Buttons -->
@@ -609,7 +670,7 @@
         <button
           type="button"
           onclick={handleApply}
-          disabled={applying || resetting}
+          disabled={applying || resetting || compactModelError !== ''}
           class="w-full sm:w-auto flex items-center justify-center gap-1.5 px-5 py-2 rounded-lg bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold shadow-md transition cursor-pointer disabled:opacity-50"
         >
           {#if applying}

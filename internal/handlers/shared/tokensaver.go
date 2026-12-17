@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"strings"
 	"sync"
 
 	"9router/proxy/internal/db"
@@ -12,19 +13,23 @@ import (
 // TokenSaverConfig holds runtime-configurable token saver flags and levels.
 // Thread-safe via RWMutex. Zero value = all off.
 type TokenSaverConfig struct {
-	mu                      sync.RWMutex
-	rtkEnabled              bool
-	rtkMode                 string
-	rtkIntensity            string
-	rtkMaxLines             int
-	rtkMaxChars             int
-	rtkDeduplicate          bool
-	rtkCategories           map[string]bool
-	rtkFilters              map[string]bool
-	rtkRawRetention         string
-	cavemanEnabled          bool
-	cavemanMode             string
-	cavemanLevel            string
+	mu              sync.RWMutex
+	rtkEnabled      bool
+	rtkMode         string
+	rtkIntensity    string
+	rtkMaxLines     int
+	rtkMaxChars     int
+	rtkDeduplicate  bool
+	rtkCategories   map[string]bool
+	rtkFilters      map[string]bool
+	rtkRawRetention string
+	cavemanEnabled  bool
+	cavemanMode     string
+	cavemanLevel    string
+	// cavemanScoped holds the resolved (enabled, level) per key and per model,
+	// filled from settings.cavemanScopes. A missing entry means "inherit the
+	// global Caveman fields".
+	cavemanScoped           map[string]cavemanScopeSetting
 	cavemanAutoClarity      bool
 	cavemanLanguage         string
 	cavemanInputMode        bool
@@ -36,7 +41,14 @@ type TokenSaverConfig struct {
 	systemPromptEnabled     bool
 	systemPromptPrefix      string
 	systemPromptSuffix      string
+	systemPromptPresets     []db.SystemPromptPreset
+	systemPromptActive      string
 	injectionGuardEnabled   bool
+	reaAllowEnabled         bool
+	toolDedupEnabled        bool
+	compactEnabled          bool
+	safeCleanupEnabled      bool
+	promptCacheEnabled      bool
 	semanticCacheEnabled    bool
 	semanticCacheTTL        int
 	semanticCacheMaxEntries int
@@ -87,6 +99,13 @@ func NewTokenSaverConfig(rtk, caveman, ponytail bool) *TokenSaverConfig {
 		systemPromptPrefix:      "",
 		systemPromptSuffix:      "",
 		injectionGuardEnabled:   true, // on by default; toggle via settings
+		// Off by default: replacing a repeated tool result with a reference
+		// rewrites request content, so it waits for the operator to switch it on,
+		// like headroom and the semantic cache.
+		toolDedupEnabled:   false,
+		compactEnabled:     false,
+		safeCleanupEnabled: false,
+		promptCacheEnabled: false,
 		// Off by default. The URL is a default the panel fills in, not a
 		// decision, so it starts "not configured" and stays that way until an
 		// operator turns headroomEnabled on.
@@ -139,6 +158,80 @@ func (c *TokenSaverConfig) SetCaveman(v bool, level ...string) {
 	if len(level) > 0 && level[0] != "" {
 		c.cavemanLevel = level[0]
 	}
+}
+
+// cavemanScopeSetting is one scoped override of the Caveman switch (nil =
+// inherit) and level ("" = inherit).
+type cavemanScopeSetting struct {
+	enabled *bool
+	level   string
+}
+
+// CavemanScoped reports the effective Caveman switch and level for one key and
+// model. Each field falls back through model scope, key scope, then the global
+// Caveman fields, so a scoped level with no scoped switch keeps the switch of
+// the scope below it. Model scopes are exact ids or a trailing-"*" prefix
+// pattern, longest match first.
+func (c *TokenSaverConfig) CavemanScoped(keyID, model string) (enabled bool, level string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	enabled, level = c.cavemanEnabled, c.cavemanLevel
+	for _, sc := range [...]cavemanScopeSetting{
+		c.keyScope(keyID),
+		c.modelScope(strings.ToLower(strings.TrimSpace(model))),
+	} {
+		if sc.enabled != nil {
+			enabled = *sc.enabled
+		}
+		if sc.level != "" {
+			level = sc.level
+		}
+	}
+	return enabled, level
+}
+
+func (c *TokenSaverConfig) modelScope(model string) cavemanScopeSetting {
+	scope, ok := c.cavemanScoped[model]
+	if ok {
+		return scope
+	}
+	best := ""
+	for pattern, sc := range c.cavemanScoped {
+		prefix, wildcard := strings.CutSuffix(pattern, "*")
+		if !wildcard || prefix == "" || !strings.HasPrefix(model, prefix) || len(prefix) <= len(best) {
+			continue
+		}
+		best, scope = prefix, sc
+	}
+	return scope
+}
+
+func (c *TokenSaverConfig) keyScope(keyID string) cavemanScopeSetting {
+	if keyID == "" {
+		return cavemanScopeSetting{}
+	}
+	return c.cavemanScoped["key:"+keyID]
+}
+
+// resolveCavemanScopes copies settings.cavemanScopes into the runtime map,
+// lower-cased so a model id typed in any case resolves. A scope that names
+// neither field is dropped: it would override nothing.
+func resolveCavemanScopes(s *db.SettingsData) map[string]cavemanScopeSetting {
+	if s == nil || len(s.CavemanScopes) == 0 {
+		return nil
+	}
+	out := make(map[string]cavemanScopeSetting, len(s.CavemanScopes))
+	for k, sc := range s.CavemanScopes {
+		if sc.Enabled == nil && sc.Level == "" {
+			continue
+		}
+		k = strings.ToLower(k)
+		if sc.Level != "" {
+			sc.Level = strings.ToLower(sc.Level)
+		}
+		out[k] = cavemanScopeSetting{enabled: sc.Enabled, level: sc.Level}
+	}
+	return out
 }
 
 // PonytailEnabled reports whether Ponytail lazy dev code style is on.
@@ -223,6 +316,29 @@ func (c *TokenSaverConfig) SetSystemPrompt(enabled bool, prefix, suffix string) 
 	c.systemPromptEnabled = enabled
 	c.systemPromptPrefix = prefix
 	c.systemPromptSuffix = suffix
+}
+
+// ActiveSystemPromptPairs returns the example turns of the active custom
+// prompt preset, or nil when no preset is active: a legacy single prompt
+// injects no pairs, exactly as before.
+func (c *TokenSaverConfig) ActiveSystemPromptPairs() []tokensaver.PromptPair {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var preset *db.SystemPromptPreset
+	for i := range c.systemPromptPresets {
+		if c.systemPromptPresets[i].Name == c.systemPromptActive {
+			preset = &c.systemPromptPresets[i]
+			break
+		}
+	}
+	if preset == nil {
+		return nil
+	}
+	pairs := make([]tokensaver.PromptPair, len(preset.Pairs))
+	for i, p := range preset.Pairs {
+		pairs[i] = tokensaver.PromptPair{User: p.User, Assistant: p.Assistant}
+	}
+	return pairs
 }
 
 // InjectionGuardEnabled reports whether the prompt-injection detector is on.
@@ -385,6 +501,7 @@ func (c *TokenSaverConfig) UpdateFromSettings(s *db.SettingsData) {
 	}
 	c.cavemanInputMode = s.CavemanInputMode
 	c.cavemanPreserveKeywords = s.CavemanPreserveKeywords
+	c.cavemanScoped = resolveCavemanScopes(s)
 
 	c.ponytailEnabled = s.PonytailEnabled
 	if s.PonytailLevel != "" {
@@ -397,7 +514,18 @@ func (c *TokenSaverConfig) UpdateFromSettings(s *db.SettingsData) {
 	c.systemPromptEnabled = s.SystemPromptEnabled
 	c.systemPromptPrefix = s.SystemPromptPrefix
 	c.systemPromptSuffix = s.SystemPromptSuffix
+	c.systemPromptPresets = nil
+	c.systemPromptActive = ""
+	if s.SystemPromptPresets != nil {
+		c.systemPromptPresets = s.SystemPromptPresets.Presets
+		c.systemPromptActive = s.SystemPromptPresets.Active
+	}
+	c.reaAllowEnabled = s.ReaAllowEnabled
+	c.toolDedupEnabled = s.ToolDedupEnabled
+	c.compactEnabled = s.CompactEnabled
+	c.safeCleanupEnabled = s.SafeCleanupEnabled
 	c.semanticCacheEnabled = s.SemanticCacheEnabled
+	c.promptCacheEnabled = s.PromptCacheEnabled
 	if s.SemanticCacheTTL > 0 {
 		c.semanticCacheTTL = s.SemanticCacheTTL
 	}
@@ -413,6 +541,80 @@ func (c *TokenSaverConfig) UpdateFromSettings(s *db.SettingsData) {
 	if s.HeadroomTimeoutMs > 0 {
 		c.headroomTimeoutMs = s.HeadroomTimeoutMs
 	}
+}
+
+// ReaAllowEnabled reports whether REA allow mode is on.
+func (c *TokenSaverConfig) ReaAllowEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.reaAllowEnabled
+}
+
+// SetReaAllow toggles REA allow mode.
+func (c *TokenSaverConfig) SetReaAllow(v bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reaAllowEnabled = v
+}
+
+// DedupEnabled reports whether cross-turn tool-output deduplication is on.
+func (c *TokenSaverConfig) DedupEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.toolDedupEnabled
+}
+
+// SetDedup toggles cross-turn tool-output deduplication.
+func (c *TokenSaverConfig) SetDedup(v bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.toolDedupEnabled = v
+}
+
+// CompactEnabled reports whether context compaction by model budget is on.
+func (c *TokenSaverConfig) CompactEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.compactEnabled
+}
+
+// SetCompact toggles context compaction by model budget.
+func (c *TokenSaverConfig) SetCompact(v bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.compactEnabled = v
+}
+
+// SafeCleanupEnabled reports whether the lossless whitespace fold and
+// duplicate-system-message cleanup is on.
+func (c *TokenSaverConfig) SafeCleanupEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.safeCleanupEnabled
+}
+
+// SetSafeCleanup toggles the safe deterministic cleanup stage.
+func (c *TokenSaverConfig) SetSafeCleanup(v bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.safeCleanupEnabled = v
+}
+
+// PromptCacheEnabled reports whether the exact-match response cache is armed.
+// It is deliberately independent of SemanticCacheEnabled: an operator who
+// wants byte-identical answers replayed without a provider call should not
+// have to accept similarity matching to get it.
+func (c *TokenSaverConfig) PromptCacheEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.promptCacheEnabled
+}
+
+// SetPromptCache toggles the exact-match response cache.
+func (c *TokenSaverConfig) SetPromptCache(v bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.promptCacheEnabled = v
 }
 
 // ClaudeCacheTTL returns the head-anchor prompt-cache window for Claude

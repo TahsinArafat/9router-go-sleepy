@@ -1,6 +1,7 @@
 package tokensaver
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
@@ -35,15 +36,19 @@ const (
 // exact-case map protected only the clients that happened to use the
 // capitalised spelling, which is the opposite of what the list is for.
 var protectedTools = map[string]bool{
-	"read":     true,
-	"grep":     true,
-	"edit":     true,
-	"write":    true,
-	"patch":    true,
-	"anchor":   true,
-	"glob":     true,
-	"view":     true,
-	"list_dir": true,
+	"read":         true,
+	"read_file":    true,
+	"readfile":     true,
+	"read_file_v2": true,
+	"view_file":    true,
+	"grep":         true,
+	"edit":         true,
+	"write":        true,
+	"patch":        true,
+	"anchor":       true,
+	"glob":         true,
+	"view":         true,
+	"list_dir":     true,
 }
 
 func isProtectedTool(name string) bool {
@@ -231,9 +236,73 @@ func CompressMessages(body []byte) ([]byte, bool) {
 	return CompressMessagesWithConfig(body, DefaultRTKConfig())
 }
 
+// rtkGateLiterals are the fixed bytes every compressible shape carries: a
+// message with role "tool", a Claude tool_result block, or a Responses
+// function_call_output item. A body whose wire bytes contain none of them
+// has nothing this stage can compress — the walk below would decode the
+// body twice, build the tool-call map, and return (body, false) — so the
+// caller's exact bytes are returned with changed=false without that work.
+//
+// A body carrying any backslash byte is never gated off: JSON \uXXXX escapes
+// decode to bytes the raw body does not contain (a "tool" value spelled
+// "tool" must still take the walk), and an escaped spelling always
+// carries a backslash. The same rule the thinking-wire gates apply.
+var rtkGateLiterals = [][]byte{
+	[]byte("tool"),                 // role "tool" messages and Claude tool_result blocks
+	[]byte("function_call_output"), // Responses tool output items
+}
+
+// bodyMentionsToolOutput reports whether body may carry a tool output this
+// stage compresses. It never reports false on a body with a compressible
+// shape; it may report true on a body without one (a request describing
+// tools in a "tools" array carries the "tool" bytes and walks).
+func bodyMentionsToolOutput(body []byte) bool {
+	if bytes.IndexByte(body, '\\') >= 0 {
+		return true
+	}
+	for _, literal := range rtkGateLiterals {
+		if bytes.Contains(body, literal) {
+			return true
+		}
+	}
+	return false
+}
+
+// compressToolText routes one tool-result payload: a resolved shell command
+// keeps the command-scoped path; a known tool with no command still gets the
+// normalize stage (upstream 7f621680); an unknown tool is content-scoped only.
+func compressToolText(text, command, toolName string, cfg RTKConfig) string {
+	if command != "" {
+		return CompressTextWithCommand(text, command, cfg)
+	}
+	if toolName != "" {
+		return compressTextWithTool(text, toolName, cfg)
+	}
+	return CompressTextWithCommand(text, "", cfg)
+}
+
+// compressToolTextDetailed is compressToolText with the metrics of the run.
+func compressToolTextDetailed(text, command, toolName string, cfg RTKConfig) RTKCompressResult {
+	if command != "" {
+		return CompressTextDetailedWithCommand(text, command, cfg)
+	}
+	if toolName != "" {
+		return compressTextWithToolDetailed(text, toolName, cfg)
+	}
+	return CompressTextDetailedWithCommand(text, "", cfg)
+}
+
 // CompressMessagesWithConfig compresses tool_result content in LLM request bodies in-place using RTKConfig.
-// Returns modified body and true if any compression was applied.
-func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
+// Returns modified body and true if any compression was applied. An optional
+// stats sink receives the per-filter savings of the request.
+func CompressMessagesWithConfig(body []byte, cfg RTKConfig, stats ...*RTKCategoryCounts) ([]byte, bool) {
+	var sink *RTKCategoryCounts
+	if len(stats) > 0 {
+		sink = stats[0]
+	}
+	if !bodyMentionsToolOutput(body) {
+		return body, false
+	}
 	var rawMap map[string]jsontext.Value
 	if err := json.Unmarshal(body, &rawMap); err != nil {
 		return body, false
@@ -281,15 +350,19 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 				continue
 			}
 			if output, ok := msg["output"].(string); ok && len(output) > MinCompressSize {
-				msg["output"] = CompressTextWithCommand(output, command, cfg)
-				compressed = true
+				if next, did := compressTextIfChanged(output, command, name, cfg, sink); did {
+					msg["output"] = next
+					compressed = true
+				}
 			} else if outputArr, ok := msg["output"].([]any); ok {
 				for _, part := range outputArr {
 					if partMap, ok := part.(map[string]any); ok {
 						if t, ok := partMap["type"].(string); ok && (t == "input_text" || t == "text") {
 							if text, ok := partMap["text"].(string); ok && len(text) > MinCompressSize {
-								partMap["text"] = CompressTextWithCommand(text, command, cfg)
-								compressed = true
+								if next, did := compressTextIfChanged(text, command, name, cfg, sink); did {
+									partMap["text"] = next
+									compressed = true
+								}
 							}
 						}
 					}
@@ -316,15 +389,19 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 				continue
 			}
 			if content, ok := msg["content"].(string); ok && len(content) > MinCompressSize {
-				msg["content"] = CompressTextWithCommand(content, command, cfg)
-				compressed = true
+				if next, did := compressTextIfChanged(content, command, name, cfg, sink); did {
+					msg["content"] = next
+					compressed = true
+				}
 			} else if contentArr, ok := msg["content"].([]any); ok {
 				for _, part := range contentArr {
 					if partMap, ok := part.(map[string]any); ok {
 						if t, ok := partMap["type"].(string); ok && t == "text" {
 							if text, ok := partMap["text"].(string); ok && len(text) > MinCompressSize {
-								partMap["text"] = CompressTextWithCommand(text, command, cfg)
-								compressed = true
+								if next, did := compressTextIfChanged(text, command, name, cfg, sink); did {
+									partMap["text"] = next
+									compressed = true
+								}
 							}
 						}
 					}
@@ -361,19 +438,25 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 				}
 
 				if text, ok := block["text"].(string); ok && len(text) > MinCompressSize {
-					block["text"] = CompressTextWithCommand(text, command, cfg)
-					compressed = true
+					if next, did := compressTextIfChanged(text, command, name, cfg, sink); did {
+						block["text"] = next
+						compressed = true
+					}
 				}
 				if content, ok := block["content"].(string); ok && len(content) > MinCompressSize {
-					block["content"] = CompressTextWithCommand(content, command, cfg)
-					compressed = true
+					if next, did := compressTextIfChanged(content, command, name, cfg, sink); did {
+						block["content"] = next
+						compressed = true
+					}
 				} else if innerArr, ok := block["content"].([]any); ok {
 					for _, innerPart := range innerArr {
 						if innerBlock, ok := innerPart.(map[string]any); ok {
 							if innerBlock["type"] == "text" {
 								if text, ok := innerBlock["text"].(string); ok && len(text) > MinCompressSize {
-									innerBlock["text"] = CompressTextWithCommand(text, command, cfg)
-									compressed = true
+									if next, did := compressTextIfChanged(text, command, name, cfg, sink); did {
+										innerBlock["text"] = next
+										compressed = true
+									}
 								}
 							}
 						}
@@ -400,26 +483,24 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 	return out, true
 }
 
-// CompressText applies content-aware compression.
+func compressTextIfChanged(text, command, toolName string, cfg RTKConfig, stats *RTKCategoryCounts) (string, bool) {
+	res := compressToolTextDetailed(text, command, toolName, cfg)
+	if res.Text != text && stats != nil && res.SavedTokens > 0 && res.MatchedFilter != "" {
+		stats.Add(res.MatchedFilter, res.SavedTokens)
+	}
+	return res.Text, res.Text != text
+}
+
+// CompressText is the content-scoped legacy entry point. The lossy
+// content-shape filters (git-diff, git-log, grep, tree, smart-truncate) are
+// disabled — upstream rtk DISABLED_FILTERS — so text that matches them is
+// returned untouched instead of being truncated; compression only happens
+// through the command-scoped filters in CompressTextDetailedWithCommand.
 func CompressText(text string) string {
 	if len(text) < MinCompressSize {
 		return text
 	}
-	trimmed := strings.TrimSpace(text)
-
-	if isGitDiff(trimmed) {
-		return compressGitDiff(trimmed)
-	}
-	if isGitLog(trimmed) {
-		return compressGitLog(trimmed)
-	}
-	if isGrepOutput(trimmed) {
-		return compressGrep(trimmed)
-	}
-	if isTreeOutput(trimmed) {
-		return compressTree(trimmed)
-	}
-	return smartTruncate(trimmed)
+	return CompressTextWithCommand(text, "", DefaultRTKConfig())
 }
 
 func isGitDiff(s string) bool {

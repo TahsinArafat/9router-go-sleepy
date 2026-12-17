@@ -34,6 +34,11 @@ var ccDecoySet = func() map[string]bool {
 	return m
 }()
 
+// CCNativeTools is the same set under its upstream name (CC_DEFAULT_TOOLS):
+// the Claude Code native tool names the model is trained on. The cloak
+// forwards them unsuffixed (upstream 82d298f2).
+var CCNativeTools = ccDecoySet
+
 func isDecoyTool(name string) bool {
 	return ccDecoySet[name]
 }
@@ -227,10 +232,15 @@ func (d *ClaudeStreamDecloaker) Events(chunk []byte) []SSEEvent {
 	}
 	changed := false
 	syntheticText := ""
+	// "index" arrives from the upstream's SSE frame, so it may be absent,
+	// null, or a non-number. Read it once with the comma-ok form (a missing
+	// or malformed index reads as 0) and reuse the value below; an
+	// unchecked assertion on it panicked the streaming goroutine on a decoy
+	// content_block_start.
+	idxVal, _ := jsonNumber(event["index"])
+	blockIdx := int(idxVal)
 	switch eventType {
 	case "content_block_start":
-		idxVal, _ := event["index"].(float64)
-		blockIdx := int(idxVal)
 		block, ok := event["content_block"].(map[string]any)
 		if ok && block["type"] == "tool_use" {
 			if name, ok := block["name"].(string); ok {
@@ -262,16 +272,14 @@ func (d *ClaudeStreamDecloaker) Events(chunk []byte) []SSEEvent {
 		}
 
 	case "content_block_delta":
-		idxVal, _ := event["index"].(float64)
-		if d.decoyBlocks[int(idxVal)] {
+		if d.decoyBlocks[blockIdx] {
 			// Suppress input_json_delta for decoy tool
 			return nil
 		}
 
 	case "content_block_stop":
-		idxVal, _ := event["index"].(float64)
-		if d.decoyBlocks[int(idxVal)] {
-			delete(d.decoyBlocks, int(idxVal))
+		if d.decoyBlocks[blockIdx] {
+			delete(d.decoyBlocks, blockIdx)
 		}
 
 	case "message_delta":
@@ -297,7 +305,7 @@ func (d *ClaudeStreamDecloaker) Events(chunk []byte) []SSEEvent {
 		events = append(events, SSEEvent{
 			Type: "content_block_delta",
 			Payload: []byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":%s}}`,
-				int(event["index"].(float64)), mustJSONString(syntheticText))),
+				blockIdx, mustJSONString(syntheticText))),
 		})
 	}
 	return events

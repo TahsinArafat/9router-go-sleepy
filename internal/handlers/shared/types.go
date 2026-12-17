@@ -27,20 +27,23 @@ type ModelInfo struct {
 
 // ConnectionData holds parsed fields from the providerConnections.data JSON blob.
 type ConnectionData struct {
-	APIKey                 string         `json:"apiKey"`
-	AccessToken            string         `json:"accessToken"`
-	AuthType               string         `json:"authType"`
-	BaseURL                string         `json:"baseUrl,omitempty"`
-	ProxyPoolID            string         `json:"proxyPoolId,omitempty"`
-	ConnectionProxyEnabled bool           `json:"connectionProxyEnabled,omitempty"`
-	ConnectionProxyURL     string         `json:"connectionProxyUrl,omitempty"`
-	ConnectionNoProxy      string         `json:"connectionNoProxy,omitempty"`
-	StrictProxy            bool           `json:"strictProxy,omitempty"`
-	AllowPrivateNetworking bool           `json:"allowPrivateNetworking,omitempty"`
-	MediaEnabled           *bool          `json:"mediaEnabled,omitempty"`
-	IsMediaActiveField     *bool          `json:"isMediaActive,omitempty"`
-	DisabledKinds          []string       `json:"disabledKinds,omitempty"`
-	ProviderSpecificData   map[string]any `json:"providerSpecificData,omitempty"`
+	APIKey                 string `json:"apiKey"`
+	AccessToken            string `json:"accessToken"`
+	AuthType               string `json:"authType"`
+	BaseURL                string `json:"baseUrl,omitempty"`
+	ProxyPoolID            string `json:"proxyPoolId,omitempty"`
+	ConnectionProxyEnabled bool   `json:"connectionProxyEnabled,omitempty"`
+	ConnectionProxyURL     string `json:"connectionProxyUrl,omitempty"`
+	ConnectionNoProxy      string `json:"connectionNoProxy,omitempty"`
+	StrictProxy            bool   `json:"strictProxy,omitempty"`
+	AllowPrivateNetworking bool   `json:"allowPrivateNetworking,omitempty"`
+	// IgnoreRateLimit mirrors data.ignoreRateLimit: keep serving this
+	// connection while its account-scoped rate-limit cooldown is active.
+	IgnoreRateLimit      bool           `json:"ignoreRateLimit,omitempty"`
+	MediaEnabled         *bool          `json:"mediaEnabled,omitempty"`
+	IsMediaActiveField   *bool          `json:"isMediaActive,omitempty"`
+	DisabledKinds        []string       `json:"disabledKinds,omitempty"`
+	ProviderSpecificData map[string]any `json:"providerSpecificData,omitempty"`
 
 	// RefusedProxies is the set of this pool's proxy URLs the current turn has
 	// already spent, keyed by pool id.
@@ -65,6 +68,12 @@ type ConnectionData struct {
 	// Never persisted and never forwarded — it carries proxy credentials, so it
 	// is redacted before it reaches a log line or the usage row.
 	ResolvedProxyURL string `json:"-"`
+
+	// ResolvedProxyIsRelay marks ResolvedProxyURL as an edge-relay endpoint
+	// rather than a dialable CONNECT proxy. Subprocess lanes must not be
+	// pointed at it through their environment: a relay forwards on headers
+	// only the gateway's own transport can speak.
+	ResolvedProxyIsRelay bool `json:"-"`
 
 	// ResolvedProxyPool is the egress label for this request's pool — the name an
 	// operator gave it in the dashboard ("Vercel Relay"). Filled in by the client
@@ -156,6 +165,10 @@ type UsageLogInfo struct {
 	SavedTokens           int
 	SavedPercent          int
 	CompressionDurationMs int
+	// RTKCategoryCounts is the per-filter RTK breakdown of this request as JSON
+	// (filter id -> {count, tokensSaved, outputs}). Empty when RTK compressed
+	// nothing; persisted beside the analytics row for the same request.
+	RTKCategoryCounts string
 }
 
 // AccountLabel returns a human-readable account identifier (email, name, or connection ID).

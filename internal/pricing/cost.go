@@ -2,6 +2,18 @@ package pricing
 
 import "strings"
 
+// LongContextPricing is the per-million-token rate for a model prompt longer
+// than Threshold tokens. It mirrors upstream's per-tier `cost` entry; all
+// fields are $/1M and use the same zero-rate fallbacks as ModelPricing.
+type LongContextPricing struct {
+	Threshold          int
+	InputPer1M         float64
+	OutputPer1M        float64
+	CachedPer1M        float64
+	ReasoningPer1M     float64
+	CacheCreationPer1M float64
+}
+
 // ModelPricing holds the per-million-token rates for a model, in $/1M.
 type ModelPricing struct {
 	InputPer1M         float64
@@ -9,6 +21,9 @@ type ModelPricing struct {
 	CachedPer1M        float64
 	ReasoningPer1M     float64
 	CacheCreationPer1M float64
+	// LongContext is the tier above LongContextPricing.Threshold. nil means
+	// the model has no long-context tier.
+	LongContext *LongContextPricing
 }
 
 // TokenCounts is what the cost formula reads. PromptTokens is cache-INCLUSIVE:
@@ -66,6 +81,11 @@ func IsFreeModel(model string) bool {
 	return false
 }
 
+// CatalogPricingLookup is installed by internal/providers to expose the
+// models.dev-synced list prices without an import cycle (providers already
+// imports this package). It is nil in unit tests that do not boot providers.
+var CatalogPricingLookup func(provider, model string) (ModelPricing, bool)
+
 // GetPricingForModel resolves the rates for a model, mirroring upstream's
 // four-step chain (open-sse/providers/pricing.js getPricingForModel):
 //
@@ -76,12 +96,47 @@ func IsFreeModel(model string) bool {
 //
 // It reports false when nothing prices the model. Upstream records a cost of 0
 // in that case rather than inventing a rate, and so does CalculateCost.
+// GetPricingForModel resolves the rates for a model, mirroring upstream's
+// chain: an operator price first (LookupUserPricing), then the exact id, then
+// the same resolution on a suffix-stripped base so a catalog-only variant
+// ([1m], -review) still prices the model it is derived from.
 func GetPricingForModel(provider, model string) (ModelPricing, bool) {
 	if model == "" {
 		return ModelPricing{}, false
 	}
+	if p, ok := resolvePricingExact(provider, model); ok {
+		return p, true
+	}
+	stripped := stripPricingSuffix(provider, model)
+	if stripped != model && stripped != "" {
+		if p, ok := resolvePricingExact(provider, stripped); ok {
+			return p, true
+		}
+	}
+	return ModelPricing{}, false
+}
+
+// resolvePricingExact reports the rates a model id maps to with no suffix
+// substitution. The operator's price layer wins over every other source, the
+// synced catalog included (OmniRoute catalogUserPricing.ts: source `user`
+// beats models.dev / LiteLLM / defaults, and GET /v1/models reports it). Then
+// the provider table, the synced catalog, the free namespace, the canonical
+// table, and the pattern table, in that order.
+func resolvePricingExact(provider, model string) (ModelPricing, bool) {
+	// The operator's price layer wins over every other source, the synced
+	// catalog included (OmniRoute catalogUserPricing.ts: source `user`
+	// beats models.dev / LiteLLM / defaults, and GET /v1/models reports it).
+	if p, ok := LookupUserPricing(provider, model); ok {
+		return p, true
+	}
 	if byModel, ok := providerPricing[strings.ToLower(provider)]; ok {
 		if p, ok := byModel[model]; ok {
+			return p, true
+		}
+	}
+
+	if CatalogPricingLookup != nil {
+		if p, ok := CatalogPricingLookup(provider, model); ok {
 			return p, true
 		}
 	}
@@ -109,27 +164,105 @@ func GetPricingForModel(provider, model string) (ModelPricing, bool) {
 	return ModelPricing{}, false
 }
 
+// stripPricingSuffix removes a catalog-only suffix from a model id so the
+// static table can price the underlying model. Upstream's getPricingForModel
+// tries the id as given and then its base, so a price that exists for the base
+// must also apply to the variant the client sent.
+//
+//   - a trailing "[1m]" is the long-context variant and is always dropped
+//     before the lookup (case-insensitive, surrounding whitespace trimmed)
+//   - on the codex/cx provider a trailing "-review" is dropped, but not from
+//     "codex-auto-review" (the CLI's own virtual model, not derived from a
+//     base) and not from any id containing "/" (the vendor names a different
+//     provider's review lane)
+//   - "-free"/":free"/"cline-free/" are never stripped: they are the free
+//     namespace and must not inherit a paid rate
+//
+// The result is the id to try next; it equals the input when nothing was
+// stripped.
+func stripPricingSuffix(provider, model string) string {
+	trimmed := strings.TrimSpace(model)
+	// "[1m]" is the long-context variant; strip it case-insensitively and
+	// re-strip after "-review" so "gpt-6-sol[1m]-review" prices as gpt-6-sol.
+	stripExt := func(id string) string {
+		if len(id) >= 4 && strings.EqualFold(id[len(id)-4:], "[1m]") {
+			return strings.TrimSpace(id[:len(id)-4])
+		}
+		return id
+	}
+	base := stripExt(trimmed)
+	if !strings.EqualFold(provider, "codex") && !strings.EqualFold(provider, "cx") {
+		return base
+	}
+	if strings.Contains(base, "/") || base == "codex-auto-review" {
+		return base
+	}
+	base = strings.TrimSuffix(base, "-review")
+	return stripExt(base)
+}
+
 // matchPricingPattern mirrors upstream matchPattern: `*` stands for any run of
 // characters including `/`, the whole string must match, and the comparison is
 // case-insensitive.
+// matchPricingPattern reports whether a model id matches a pricing pattern with
+// '*' wildcards.
+//
+// It walks the pattern's segments in place. This runs twice per request on the
+// pricing path (streaming and recorded usage), and the strings.Split version
+// used to allocate a slice plus a lowered copy of every segment on each call:
+// ~4MB of the request path in the measured rig.
 func matchPricingPattern(pattern, model string) bool {
-	parts := strings.Split(pattern, "*")
-	if len(parts) == 1 {
-		return strings.EqualFold(parts[0], model)
+	star := strings.IndexByte(pattern, '*')
+	if star < 0 {
+		return strings.EqualFold(pattern, model)
 	}
-	rest := model
-	if !strings.HasPrefix(strings.ToLower(rest), strings.ToLower(parts[0])) {
-		return false
+	if star > 0 {
+		if len(model) < star || !strings.EqualFold(model[:star], pattern[:star]) {
+			return false
+		}
+		model = model[star:]
 	}
-	rest = rest[len(parts[0]):]
-	for i := 1; i < len(parts)-1; i++ {
-		idx := strings.Index(strings.ToLower(rest), strings.ToLower(parts[i]))
+	// Everything after the first star: either more segments, or the trailing
+	// one, which is a suffix.
+	seg := pattern[star:]
+	for {
+		next := strings.IndexByte(seg[1:], '*')
+		if next < 0 {
+			break
+		}
+		frag := seg[1 : next+1]
+		if frag == "" {
+			// An empty middle segment matches at the front, exactly where the
+			// split version's Index("", rest) found it.
+			seg = seg[next+1:]
+			continue
+		}
+		idx := indexFold(model, frag)
 		if idx < 0 {
 			return false
 		}
-		rest = rest[idx+len(parts[i]):]
+		model = model[idx+len(frag):]
+		seg = seg[next+1:]
 	}
-	return strings.HasSuffix(strings.ToLower(rest), strings.ToLower(parts[len(parts)-1]))
+	last := seg[1:]
+	return len(model) >= len(last) && strings.EqualFold(model[len(model)-len(last):], last)
+}
+
+// indexFold finds the first case-insensitive occurrence of substr in s without
+// allocating, where strings.Index(strings.ToLower(s), strings.ToLower(substr))
+// would build two lowered copies. Patterns and model ids are short ASCII in
+// practice, so the quadratic scan never leaves the first few bytes.
+func indexFold(s, substr string) int {
+	n := len(substr)
+	if n == 0 {
+		return 0
+	}
+	for i := 0; i+n <= len(s); i++ {
+		if strings.EqualFold(s[i:i+n], substr) {
+			return i
+		}
+	}
+	return -1
 }
 
 // CalculateCost is the Go port of upstream calculateCostFromTokens. prompt_tokens
@@ -137,7 +270,42 @@ func matchPricingPattern(pattern, model string) bool {
 // input rate applies and then charged separately; a rate left at zero in the
 // table falls back the way upstream does (cached → input, reasoning → output,
 // cache_creation → input).
+//
+// A model with a long-context tier bills a prompt longer than its threshold
+// at the tier's rates instead; see longContextPricing.
+// longContextPricing returns the tier that prices a prompt of tokens.PromptTokens,
+// or nil when the model has no long-context tier or the prompt is at or below
+// its threshold. The threshold is exclusive: exactly at it stays on the standard
+// rate. A partial tier fills its missing rates from the standard ones the way
+// upstream's `{ ...pricing, ...longContext }` merge does.
+func longContextPricing(tokens TokenCounts, p ModelPricing) ModelPricing {
+	lc := p.LongContext
+	if lc == nil || lc.Threshold <= 0 || tokens.PromptTokens <= lc.Threshold {
+		return p
+	}
+	merged := p
+	merged.InputPer1M = lc.InputPer1M
+	merged.OutputPer1M = lc.OutputPer1M
+	if lc.CachedPer1M != 0 {
+		merged.CachedPer1M = lc.CachedPer1M
+	} else if p.CachedPer1M > 0 {
+		merged.CachedPer1M = p.CachedPer1M
+	}
+	if lc.ReasoningPer1M != 0 {
+		merged.ReasoningPer1M = lc.ReasoningPer1M
+	} else if p.ReasoningPer1M > 0 {
+		merged.ReasoningPer1M = p.ReasoningPer1M
+	}
+	if lc.CacheCreationPer1M != 0 {
+		merged.CacheCreationPer1M = lc.CacheCreationPer1M
+	} else if p.CacheCreationPer1M > 0 {
+		merged.CacheCreationPer1M = p.CacheCreationPer1M
+	}
+	return merged
+}
+
 func CalculateCost(tokens TokenCounts, p ModelPricing) float64 {
+	p = longContextPricing(tokens, p)
 	nonCachedInput := tokens.PromptTokens - tokens.CachedTokens - tokens.CacheCreationTokens
 	if nonCachedInput < 0 {
 		nonCachedInput = 0

@@ -134,17 +134,11 @@ func (h *MediaHandler) tryGeminiImageConn(
 		return false, fmt.Errorf("get gemini config: %w", err)
 	}
 
-	baseURL := strings.TrimRight(providerCfg.BaseURL, "/")
-	if strings.TrimSpace(connData.BaseURL) != "" {
-		baseURL = strings.TrimRight(strings.TrimSpace(connData.BaseURL), "/")
-	}
-	if baseURL == "" {
-		baseURL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-	}
 	// The chat base is the OpenAI-compat surface; the image lane is the
-	// native one two segments up.
-	baseURL = strings.TrimSuffix(baseURL, "/chat/completions")
-	baseURL = strings.TrimSuffix(baseURL, "/openai")
+	// native one. Normalise every stored spelling to the …/v1beta root so a
+	// bare-host or /embeddings base can no longer dial a route Google never
+	// served (404).
+	baseURL := geminiNativeBaseFrom(connData.BaseURL, providerCfg.BaseURL)
 	targetURL := fmt.Sprintf("%s/models/%s:generateContent", baseURL, url.PathEscape(model))
 
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(payload))
@@ -152,7 +146,10 @@ func (h *MediaHandler) tryGeminiImageConn(
 		return false, fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	handlerutil.SetAuthHeader(httpReq, apiKey, providerCfg.AuthHeader, providerCfg.AuthScheme)
+	// The native surface verifies API keys on x-goog-api-key; a Bearer token
+	// there is read as an OAuth credential and refused (401) where the same
+	// key on x-goog-api-key is verified.
+	setGeminiNativeAuth(httpReq.Header, apiKey)
 
 	client, clientErr := h.ChatH.GetClientForConnection(connData)
 	if clientErr != nil {
@@ -173,7 +170,7 @@ func (h *MediaHandler) tryGeminiImageConn(
 		log.Warn("media", "gemini image error", "status", resp.StatusCode, "body", errText)
 		backoff := 0
 		if h.Repo != nil {
-			backoff = h.Repo.GetConnectionBackoffLevel(conn.ID)
+			backoff = h.Repo.GetConnectionBackoffLevel(r.Context(), conn.ID)
 		}
 		classification := providers.ClassifyError(resp.StatusCode, errText, backoff, respBody)
 		resetSec, hasReset := geminiQuotaResetSeconds(respBody)
@@ -183,7 +180,7 @@ func (h *MediaHandler) tryGeminiImageConn(
 			if hasReset {
 				cooldownSec = int(resetSec)
 			}
-			_ = h.Repo.LockConnectionModel(conn.ID, model, cooldownSec, classification.NewBackoffLevel)
+			_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, model, cooldownSec, classification.NewBackoffLevel)
 		}
 		return shouldRotate, fmt.Errorf("gemini image failed with status %d: %s", resp.StatusCode, string(respBody[:min(300, len(respBody))]))
 	}
@@ -200,7 +197,7 @@ func (h *MediaHandler) tryGeminiImageConn(
 	if h.Repo != nil {
 		_ = h.Repo.UpdateConnectionLastUsed(conn.ID)
 		if !handlerutil.IsProbeContext(r.Context()) {
-			_ = h.Repo.UnlockConnectionModel(conn.ID, model)
+			_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, model)
 		}
 	}
 	return false, nil

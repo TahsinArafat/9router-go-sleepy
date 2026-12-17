@@ -16,13 +16,9 @@ package db
 import (
 	"context"
 	"database/sql"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"slices"
 
-	"9router/proxy/internal/log"
-	"9router/proxy/internal/models"
 	"9router/proxy/internal/vault"
 )
 
@@ -62,6 +58,7 @@ var providerSpecificSecretFields = []string{
 	// provider. It is a credential: the WAF reads it, and it decides whether
 	// the site's document path answers the router or challenges it.
 	"deepSeekCookie",
+	"firebaseIdToken",
 }
 
 // slotFields maps each sealed slot to the whitelisted data fields it holds.
@@ -128,12 +125,12 @@ func (r *Repo) GetConnectionSealed(id, field string) (wrappedDEK, ciphertext str
 // SetConnectionSealed writes one slot's sealed pair with a single UPDATE. It
 // never reads the row first: two background writers race on this table, and a
 // read-modify-write here would let one clobber the other's column.
-func (r *Repo) SetConnectionSealed(id, field, wrappedDEK, ciphertext string) error {
+func (r *Repo) SetConnectionSealed(ctx context.Context, id, field, wrappedDEK, ciphertext string) error {
 	cols, known := slotColumns[field]
 	if !known {
 		return fmt.Errorf("set connection sealed %s: unknown slot %q", id, field)
 	}
-	res, err := r.db.Exec(
+	res, err := r.db.ExecContext(ctx,
 		`UPDATE providerConnections SET `+cols[0]+` = ?, `+cols[1]+` = ?, updatedAt = ? WHERE id = ?`,
 		wrappedDEK, ciphertext, nowUTC(), id)
 	if err != nil {
@@ -220,11 +217,11 @@ func (r *Repo) VaultCounts(ctx context.Context) (sealed, plaintext int, err erro
 // ciphertext untouched. Rows whose DEK cannot be unwrapped (wrong current key,
 // tampered) are skipped and named in failures, never rewritten: a rotation
 // must not destroy the rows it cannot read.
-func (r *Repo) RewrapConnectionDEKs(v *vault.Vault, newMasterKey []byte) (rewrapped int, failures []string, err error) {
+func (r *Repo) RewrapConnectionDEKs(ctx context.Context, v *vault.Vault, newMasterKey []byte) (rewrapped int, failures []string, err error) {
 	if v == nil || !v.Enabled() {
 		return 0, nil, vault.ErrDisabled
 	}
-	rows, err := r.db.Query(`SELECT id, ` + sealedColumns + ` FROM providerConnections
+	rows, err := r.db.QueryContext(ctx, `SELECT id, `+sealedColumns+` FROM providerConnections
 		WHERE secretWrappedDEK <> '' OR tokenWrappedDEK <> '' OR refreshWrappedDEK <> ''`)
 	if err != nil {
 		return 0, nil, fmt.Errorf("rewrap connection DEKs: %w", err)
@@ -264,7 +261,7 @@ func (r *Repo) RewrapConnectionDEKs(v *vault.Vault, newMasterKey []byte) (rewrap
 			failures = append(failures, t.id+"/"+t.slot)
 			continue
 		}
-		if setErr := r.SetConnectionSealed(t.id, t.slot, wrapped, ciphertext); setErr != nil {
+		if setErr := r.SetConnectionSealed(ctx, t.id, t.slot, wrapped, ciphertext); setErr != nil {
 			failures = append(failures, t.id+"/"+t.slot)
 			continue
 		}
@@ -277,239 +274,3 @@ func (r *Repo) RewrapConnectionDEKs(v *vault.Vault, newMasterKey []byte) (rewrap
 // and into the sealed columns, returning the redacted payload to store. It
 // returns data unchanged when the vault is disabled or the payload is not a
 // JSON object, so every writer keeps one code path.
-func (r *Repo) sealConnectionData(id, data string) (string, error) {
-	if !r.sealingEnabled() || data == "" {
-		return data, nil
-	}
-	fields, ok := decodeObject(data)
-	if !ok {
-		return data, nil
-	}
-	sealedAny := false
-	for _, slot := range SealedSlots {
-		payload, taken := takeSlotFields(fields, slot)
-		if !taken {
-			continue
-		}
-		// If slot is SlotSecret, also check if there are nested providerSpecificData secret fields to include in the same secret slot payload!
-		if slot == SlotSecret {
-			if psd, ok := fields["providerSpecificData"].(map[string]any); ok {
-				if payload == nil {
-					payload = make(map[string]any)
-				}
-				for _, name := range providerSpecificSecretFields {
-					if s, ok := psd[name].(string); ok && s != "" {
-						payload["nested.providerSpecificData."+name] = s
-						delete(psd, name)
-					}
-				}
-			}
-		}
-
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return data, fmt.Errorf("seal connection %s/%s: marshal: %w", id, slot, err)
-		}
-		wrapped, ciphertext, err := r.Vault().Seal(string(encoded))
-		if err != nil {
-			return data, fmt.Errorf("seal connection %s/%s: %w", id, slot, err)
-		}
-		if err = r.SetConnectionSealed(id, slot, wrapped, ciphertext); err != nil {
-			return data, err
-		}
-		// Redact exactly the sealed fields
-		for name := range payload {
-			if len(name) > 28 && name[:28] == "nested.providerSpecificData." {
-				// already deleted from psd above
-				continue
-			}
-			delete(fields, name)
-		}
-		sealedAny = true
-	}
-
-	// If there are unsealed nested providerSpecificData secret fields, merge them into SlotSecret
-	if psd, ok := fields["providerSpecificData"].(map[string]any); ok {
-		nestedPayload := make(map[string]any)
-		for _, name := range providerSpecificSecretFields {
-			if s, ok := psd[name].(string); ok && s != "" {
-				nestedPayload["nested.providerSpecificData."+name] = s
-				delete(psd, name)
-			}
-		}
-		if len(nestedPayload) > 0 {
-			secretWrapped, secretCt, _, _ := r.GetConnectionSealed(id, SlotSecret)
-			if secretWrapped != "" && secretCt != "" {
-				if plain, err := r.Vault().Open(secretWrapped, secretCt); err == nil {
-					if existingDecoded, ok := decodeObject(plain); ok {
-						for k, v := range existingDecoded {
-							nestedPayload[k] = v
-						}
-					}
-				}
-			}
-			encoded, err := json.Marshal(nestedPayload)
-			if err != nil {
-				return data, fmt.Errorf("seal connection %s/nested: marshal: %w", id, err)
-			}
-			wrapped, ciphertext, err := r.Vault().Seal(string(encoded))
-			if err != nil {
-				return data, fmt.Errorf("seal connection %s/nested: %w", id, err)
-			}
-			if err = r.SetConnectionSealed(id, SlotSecret, wrapped, ciphertext); err != nil {
-				return data, err
-			}
-			sealedAny = true
-		}
-	}
-
-	if !sealedAny {
-		return data, nil
-	}
-	redacted, err := json.Marshal(fields)
-	if err != nil {
-		return data, fmt.Errorf("seal connection %s: marshal redacted: %w", id, err)
-	}
-	return string(redacted), nil
-}
-
-// openConnectionData re-injects the sealed credentials into a data payload. A
-// slot that fails to decrypt is left sealed and logged, and the payload is
-// still returned with whatever did open — one bad row must never take the other
-// connections down with it, and the row keeps its ciphertext for a later retry
-// once the right key is back.
-func (r *Repo) openConnectionData(id, data string, sealed [6]string) string {
-	v := r.Vault()
-	if v == nil {
-		return data
-	}
-	fields, ok := decodeObject(data)
-	if !ok {
-		return data
-	}
-	opened := false
-	for i, slot := range SealedSlots {
-		wrapped, ciphertext := sealed[i*2], sealed[i*2+1]
-		if wrapped == "" || ciphertext == "" {
-			continue
-		}
-		plain, err := v.Open(wrapped, ciphertext)
-		if err != nil {
-			log.Warn("vault", "sealed credential could not be opened; row left untouched",
-				"conn", id, "slot", slot, "error", err)
-			continue
-		}
-		decoded, ok := decodeObject(plain)
-		if !ok {
-			log.Warn("vault", "sealed payload is not an object; row left untouched",
-				"conn", id, "slot", slot)
-			continue
-		}
-		for k, val := range decoded {
-			if len(k) > 28 && k[:28] == "nested.providerSpecificData." {
-				fieldName := k[28:]
-				psd, ok := fields["providerSpecificData"].(map[string]any)
-				if !ok {
-					psd = make(map[string]any)
-					fields["providerSpecificData"] = psd
-				}
-				psd[fieldName] = val
-			} else {
-				fields[k] = val
-			}
-		}
-		opened = true
-	}
-	if !opened {
-		return data
-	}
-	merged, err := json.Marshal(fields)
-	if err != nil {
-		return data
-	}
-	return string(merged)
-}
-
-// connSecretFields returns the whitelisted credential names present in a data
-// payload with a non-empty string value (including nested providerSpecificData secret fields).
-func connSecretFields(data string) []string {
-	fields, ok := decodeObject(data)
-	if !ok {
-		return nil
-	}
-	var found []string
-	for _, slot := range SealedSlots {
-		for _, name := range slotFields[slot] {
-			if s, ok := fields[name].(string); ok && s != "" {
-				found = append(found, name)
-			}
-		}
-	}
-	if psd, ok := fields["providerSpecificData"].(map[string]any); ok {
-		for _, name := range providerSpecificSecretFields {
-			if s, ok := psd[name].(string); ok && s != "" {
-				found = append(found, "providerSpecificData."+name)
-			}
-		}
-	}
-	return found
-}
-
-// takeSlotFields reports the non-empty string credentials for one slot.
-func takeSlotFields(fields map[string]any, slot string) (payload map[string]any, taken bool) {
-	for name, value := range fields {
-		s, isString := value.(string)
-		if !isString || s == "" || !slices.Contains(slotFields[slot], name) {
-			continue
-		}
-		if payload == nil {
-			payload = make(map[string]any, len(slotFields[slot]))
-		}
-		payload[name] = value
-	}
-	return payload, payload != nil
-}
-
-// decodeObject parses a JSON object payload. Anything else (empty, a scalar, a
-// list, malformed) returns ok=false so the caller leaves the row alone rather
-// than mangling a shape it does not understand.
-func decodeObject(raw string) (map[string]any, bool) {
-	if raw == "" {
-		return nil, false
-	}
-	var fields map[string]any
-	if err := json.Unmarshal([]byte(raw), &fields); err != nil || fields == nil {
-		return nil, false
-	}
-	return fields, true
-}
-
-// hydrate re-injects sealed credentials into a connection's data payload.
-//
-// It costs one extra SELECT per row and only when the vault is enabled; a
-// plaintext install reads exactly as before. The sealed columns may be absent
-// on a database built by an older fixture, which is why a failed query
-// degrades to "no sealed credentials" instead of failing the read.
-func (r *Repo) hydrate(conn *models.ProviderConnection) {
-	if conn == nil || !r.sealingEnabled() {
-		return
-	}
-	conn.Data = r.openConnectionData(conn.ID, conn.Data, r.sealedPairFor(conn.ID))
-}
-
-// sealedPairFor reads all three sealed column pairs for one row.
-func (r *Repo) sealedPairFor(id string) (sealed [6]string) {
-	row := r.db.QueryRow(`SELECT `+sealedColumns+` FROM providerConnections WHERE id = ? LIMIT 1`, id)
-	if err := row.Scan(&sealed[0], &sealed[1], &sealed[2], &sealed[3], &sealed[4], &sealed[5]); err != nil {
-		return [6]string{}
-	}
-	return sealed
-}
-
-// sealOnWrite moves any plaintext credential in data into the sealed columns
-// and returns the payload to store. Writers call it once the row exists, so a
-// create is insert-then-seal and an update is seal-then-write. A vault-less
-// install gets data back unchanged and issues no statement at all.
-func (r *Repo) sealOnWrite(id, data string) (string, error) {
-	return r.sealConnectionData(id, data)
-}

@@ -179,6 +179,11 @@ func parseChartPeriod(raw string) (kind string, count int) {
 		return raw, 24
 	case "all":
 		return "all", 0
+	case "month":
+		// Month-to-date, with its own kind: a day count of 0 already means
+		// "from the earliest row" (the `all` preset), so reusing it here would
+		// silently widen the chart to the whole ledger.
+		return "month", 0
 	case "30d":
 		return "daily", 30
 	case "60d":
@@ -212,6 +217,9 @@ func HandleUsageChart(repo *db.Repo) http.HandlerFunc {
 			buckets = hourlyChartBuckets(repo, start, count)
 		case "24h", "hourly":
 			buckets = hourlyChartBuckets(repo, now.Add(-time.Duration(count)*time.Hour), count)
+		case "month":
+			// One bucket per day elapsed in the calendar month, including today.
+			buckets = dailyChartBuckets(repo, now, now.Day())
 		default:
 			buckets = dailyChartBuckets(repo, now, count)
 		}
@@ -272,10 +280,17 @@ func dailyChartBuckets(repo *db.Repo, now time.Time, count int) []chartBucket {
 		}
 	}
 
+	// The ledger keys days in UTC, so the chart's calendar is UTC too. Deriving
+	// days from the local now shifts the newest label and starts the family
+	// range at now's time-of-day, which drops rows recorded earlier that day.
+	utcNow := now.UTC()
+	firstDay := time.Date(utcNow.Year(), utcNow.Month(), utcNow.Day(), 0, 0, 0, 0, time.UTC).
+		AddDate(0, 0, -(count - 1))
+
 	index := make(map[string]int, count)
 	buckets := make([]chartBucket, count)
 	for i := 0; i < count; i++ {
-		d := now.AddDate(0, 0, -(count - 1 - i))
+		d := firstDay.AddDate(0, 0, i)
 		key := dayKeyFor(d)
 		index[key] = i
 		buckets[i] = chartBucket{Label: d.Format("Jan 2"), ByModel: map[string]int64{}}
@@ -298,7 +313,7 @@ func dailyChartBuckets(repo *db.Repo, now time.Time, count int) []chartBucket {
 		buckets[i].Cost = dayData.Cost
 	}
 
-	rangeStart := now.AddDate(0, 0, -(count - 1))
+	rangeStart := firstDay
 	rows, err := repo.GetUsageHistoryChartSince(rangeStart.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return buckets

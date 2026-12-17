@@ -8,6 +8,7 @@
   import type { ProviderCatalogItem } from '../../lib/providers'
   import Badge from '../../lib/ui/Badge.svelte'
   import ProviderArtwork from '../providers/ProviderArtwork.svelte'
+  import { pushEscapeHandler } from '../../lib/ui/escapeStack'
   import { type MediaKind, MEDIA_KIND_INFO } from './mediaTypes'
   import NoAuthProxyCard from './NoAuthProxyCard.svelte'
   import TtsExampleCard from './TtsExampleCard.svelte'
@@ -109,6 +110,11 @@
   // Connections state
   let providerConns = $derived(connections.filter((c) => c.provider === provider.id))
   let showAddConnModal = $state(false)
+  // Escape on the shared stack, so a dialog opened over this one closes first.
+  $effect(() => {
+    if (!showAddConnModal) return
+    return pushEscapeHandler(() => (showAddConnModal = false))
+  })
   let newConnKey = $state('')
   let newConnName = $state('')
   let newConnError = $state('')
@@ -238,13 +244,18 @@
   // Models state — upstream parity (ModelsCard kindFilter): builtin filtered by
   // kind + custom models for this provider+kind (providerAlias match, builtin dedupe).
   let customKindModels = $state<Array<{ id: string; name?: string }>>([])
+  // Live ElevenLabs account catalog (24h server-side cache) — upstream parity:
+  // TtsExampleCard model choices come from the live /models list, not a static one.
+  let liveTTSModels = $state<Array<{ id: string; name?: string }>>([])
   let rawModels = $derived(getModelsByProviderId(provider.id))
   let mediaModels = $derived.by(() => {
     const builtin = rawModels.filter((m) => getModelKind(m) === kind)
+    const live = kind === 'tts' && provider.id === 'elevenlabs' ? liveTTSModels : []
     const seen = new Set(builtin.map((m) => m.id))
-    return [...builtin, ...customKindModels.filter((m) => m.id && !seen.has(m.id))]
+    return [...builtin, ...live.filter((m) => m.id && !seen.has(m.id)), ...customKindModels.filter((m) => m.id && !seen.has(m.id))]
   })
   let selectedModelId = $state('')
+  let selectedModelObj = $derived(mediaModels.find((m: any) => m.id === selectedModelId) ?? null)
 
   // Custom media models — upstream SttExampleCard parity: (d.models || [])
   // filtered by kind + providerAlias (alias or id), reload on focus/changed.
@@ -261,6 +272,16 @@
       }).catch(() => {})
     }
     loadCustom()
+    // Live ElevenLabs TTS catalog from the account (24h server-side cache).
+    if (k === 'tts' && pid === 'elevenlabs') {
+      fetch('/api/media-providers/tts/elevenlabs/models').then(async (r) => {
+        if (!r.ok) return
+        const d: any = await r.json()
+        liveTTSModels = (d?.models || []).map((m: any) => ({ id: m.id, name: m.name }))
+      }).catch(() => {})
+    } else {
+      liveTTSModels = []
+    }
     const unsub = subscribeCustomModelsChanged(loadCustom)
     return unsub
   })
@@ -463,6 +484,9 @@
       return `curl -X POST ${origin}/v1/audio/transcriptions \\\n  -H "Authorization: Bearer ${key}" \\\n  -F "file=@${exampleInput || 'audio.mp3'}" \\\n  -F "model=${qualifiedModel}" \\\n  -F "response_format=${sttResponseFormat}"`
     }
     if (kind === 'systemone') {
+      if ((selectedModelObj as any)?.payloadShape === 'fields') {
+        return `curl -X POST ${origin}/v1/systemone \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"${qualifiedModel}","state":"${exampleInput}","fields":{"probe":{"type":"text","instructions":"${exampleQuestion}"}}}'`
+      }
       return `curl -X POST ${origin}/v1/systemone \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"${qualifiedModel}","state":"${exampleInput}","questions":{"is_urgent":{"type":"noul","instructions":"${exampleQuestion}"}}}'`
     }
     if (kind === 'webSearch') {
@@ -570,10 +594,13 @@
         })
       } else if (kind === 'systemone') {
         headers['Content-Type'] = 'application/json'
+        const systemoneBody = (selectedModelObj as any)?.payloadShape === 'fields'
+          ? { model: qualifiedModel, state: exampleInput, fields: { probe: { type: 'text', instructions: exampleQuestion } } }
+          : { model: qualifiedModel, state: exampleInput, questions: { is_urgent: { type: 'noul', instructions: exampleQuestion } } }
         res = await fetch('/v1/systemone', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ model: qualifiedModel, state: exampleInput, questions: { is_urgent: { type: 'noul', instructions: exampleQuestion } } })
+          body: JSON.stringify(systemoneBody)
         })
       } else if (kind === 'webSearch') {
         headers['Content-Type'] = 'application/json'

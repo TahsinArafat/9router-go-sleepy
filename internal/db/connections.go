@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -51,26 +52,26 @@ func scanConnection(scan func(dest ...any) error, conn *models.ProviderConnectio
 
 // CreateProviderConnection inserts a new provider connection carrying just an
 // API key, the shape OAuth imports and CLI provisioning use.
-func (r *Repo) CreateProviderConnection(id, provider, authType, name string, apiKey string) error {
+func (r *Repo) CreateProviderConnection(ctx context.Context, id, provider, authType, name string, apiKey string) error {
 	data, err := json.Marshal(map[string]string{"apiKey": apiKey})
 	if err != nil {
 		return fmt.Errorf("marshal provider connection data: %w", err)
 	}
 	now := nowUTC()
-	if _, err = r.db.Exec(
-		`INSERT INTO providerConnections (id, provider, authType, name, isActive, data, createdAt, updatedAt) VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
-		id, provider, authType, name, string(data), now, now,
+	if _, err = r.db.ExecContext(ctx,
+		`INSERT INTO providerConnections (id, provider, authType, name, isActive, data, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, provider, authType, name, true, string(data), now, now,
 	); err != nil {
 		return fmt.Errorf("create provider connection: %w", err)
 	}
 	// Seal after the insert: the sealed columns are written with one UPDATE per
 	// slot, which needs the row to exist.
-	sealed, err := r.sealOnWrite(id, string(data))
+	sealed, err := r.sealOnWrite(ctx, id, string(data))
 	if err != nil {
 		return err
 	}
 	if sealed != string(data) {
-		if _, err = r.db.Exec(`UPDATE providerConnections SET data = ? WHERE id = ?`, sealed, id); err != nil {
+		if _, err = r.db.ExecContext(ctx, `UPDATE providerConnections SET data = ? WHERE id = ?`, sealed, id); err != nil {
 			return fmt.Errorf("create provider connection: redact data: %w", err)
 		}
 	}
@@ -82,34 +83,34 @@ func (r *Repo) CreateProviderConnection(id, provider, authType, name string, api
 // + proxyPoolId, as the dashboard add-key modal sends them). A nil priority
 // falls back to max(existing priority for the provider) + 1, matching upstream
 // connectionsRepo when the caller omits priority.
-func (r *Repo) CreateProviderConnectionFull(id, provider, authType, name string, priority *int, dataJSON string) error {
+func (r *Repo) CreateProviderConnectionFull(ctx context.Context, id, provider, authType, name string, priority *int, dataJSON string) error {
 	if dataJSON == "" {
 		dataJSON = "{}"
 	}
 	priorityVal := 1
 	if priority != nil {
 		priorityVal = *priority
-	} else if next, err := r.NextConnectionPriority(provider); err == nil && next > 0 {
+	} else if next, err := r.NextConnectionPriority(ctx, provider); err == nil && next > 0 {
 		priorityVal = next
 	}
 	now := nowUTC()
-	_, err := r.db.Exec(
-		`INSERT INTO providerConnections (id, provider, authType, name, priority, isActive, data, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-		id, provider, authType, name, priorityVal, dataJSON, now, now,
+	_, err := r.db.ExecContext(ctx,
+		`INSERT INTO providerConnections (id, provider, authType, name, priority, isActive, data, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, provider, authType, name, priorityVal, true, dataJSON, now, now,
 	)
 	if err != nil {
 		return fmt.Errorf("create provider connection: %w", err)
 	}
 	// Seal after the insert so the credentials land in their own columns and
 	// the stored payload keeps only what the model resolver must read.
-	sealed, err := r.sealOnWrite(id, dataJSON)
+	sealed, err := r.sealOnWrite(ctx, id, dataJSON)
 	if err != nil {
 		return err
 	}
 	if sealed == dataJSON {
 		return nil
 	}
-	if _, err = r.db.Exec(`UPDATE providerConnections SET data = ? WHERE id = ?`, sealed, id); err != nil {
+	if _, err = r.db.ExecContext(ctx, `UPDATE providerConnections SET data = ? WHERE id = ?`, sealed, id); err != nil {
 		return fmt.Errorf("create provider connection: redact data: %w", err)
 	}
 	return nil
@@ -117,11 +118,11 @@ func (r *Repo) CreateProviderConnectionFull(id, provider, authType, name string,
 
 // ResolveDefaultPriority returns the next sequential priority for a provider
 // (max(existing priority) + 1), or 1 if no connections exist yet.
-func (r *Repo) ResolveDefaultPriority(provider string) int {
+func (r *Repo) ResolveDefaultPriority(ctx context.Context, provider string) int {
 	if r == nil || r.db == nil {
 		return 1
 	}
-	if next, err := r.NextConnectionPriority(provider); err == nil && next > 0 {
+	if next, err := r.NextConnectionPriority(ctx, provider); err == nil && next > 0 {
 		return next
 	}
 	return 1
@@ -129,9 +130,9 @@ func (r *Repo) ResolveDefaultPriority(provider string) int {
 
 // NextConnectionPriority returns max(priority) + 1 for a provider, or 1 when the
 // provider has no connections yet.
-func (r *Repo) NextConnectionPriority(provider string) (int, error) {
+func (r *Repo) NextConnectionPriority(ctx context.Context, provider string) (int, error) {
 	var maxPriority sql.NullInt64
-	if err := r.db.QueryRow(
+	if err := r.db.QueryRowContext(ctx,
 		`SELECT MAX(priority) FROM providerConnections WHERE provider = ?`, provider,
 	).Scan(&maxPriority); err != nil {
 		return 0, fmt.Errorf("next connection priority for %s: %w", provider, err)
@@ -158,7 +159,7 @@ func (r *Repo) GetProviderConnectionByName(provider, authType, name string) (*mo
 	).Scan(&conn.ID, &conn.Provider, &conn.AuthType, &conn.Name, &conn.Email,
 		&conn.Priority, &conn.IsActive, &conn.Data, &conn.LastUsedAt, &conn.ConsecutiveUseCount,
 		&conn.CreatedAt, &conn.UpdatedAt)
-	if err == sql.ErrNoRows {
+	if isNoRows(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -176,7 +177,7 @@ func (r *Repo) GetProviderConnectionByID(id string) (*models.ProviderConnection,
 		`SELECT `+providerConnectionColumns+` FROM providerConnections WHERE id = ? LIMIT 1`,
 		id,
 	).Scan, &conn)
-	if err == sql.ErrNoRows {
+	if isNoRows(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -205,10 +206,14 @@ func (r *Repo) ResolveConnectionRoutingByPrefix(prefix string) (provider string,
 		return p, id, true
 	}
 	// 2. Name lookup (case-insensitive, exact or space-to-dash normalized)
+	// lower() on both sides rather than SQLite's `COLLATE NOCASE`: PostgreSQL
+	// has no nocase collation (SQLSTATE 42704), so name routing silently
+	// returned ok=false there. lower() exists on both engines and compares
+	// case-insensitively on each.
 	err = r.db.QueryRowContext(
 		context.Background(),
 		`SELECT provider, id FROM providerConnections
-		 WHERE isActive = TRUE AND (name = ? COLLATE NOCASE OR replace(name, ' ', '-') = ? COLLATE NOCASE)
+		 WHERE isActive = TRUE AND (lower(name) = lower(?) OR lower(replace(name, ' ', '-')) = lower(?))
 		 LIMIT 1`,
 		prefix, normPrefix,
 	).Scan(&p, &id)
@@ -222,16 +227,16 @@ func (r *Repo) ResolveConnectionRoutingByPrefix(prefix string) (provider string,
 // data in place, keeping its id and position in the rotation. This is what an
 // explicit overwrite does: the caller asked to change the key behind a name
 // they already own, not to add a second row with the same name.
-func (r *Repo) ReplaceProviderConnectionPayload(id, name, dataJSON string) error {
+func (r *Repo) ReplaceProviderConnectionPayload(ctx context.Context, id, name, dataJSON string) error {
 	// Seal first: this is the dashboard's overwrite path, so the new key must
 	// never land in `data` in the clear even for the moment between the two
 	// statements.
-	sealed, err := r.sealOnWrite(id, dataJSON)
+	sealed, err := r.sealOnWrite(ctx, id, dataJSON)
 	if err != nil {
 		return err
 	}
 	now := nowUTC()
-	res, err := r.db.Exec(
+	res, err := r.db.ExecContext(ctx,
 		`UPDATE providerConnections SET name = ?, data = ?, updatedAt = ? WHERE id = ?`,
 		name, sealed, now, id,
 	)
@@ -240,6 +245,67 @@ func (r *Repo) ReplaceProviderConnectionPayload(id, name, dataJSON string) error
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("replace provider connection %s: no such connection", id)
+	}
+	return nil
+}
+
+// MergeReconnectOAuthData persists an OAuth reconnect's refreshed credentials
+// in one guarded statement. It re-reads the row at write time (never the
+// snapshot taken when the popup opened), merges the OAuth-owned fields into
+// the fresh payload, seals the credentials without writing anything, and
+// persists the redacted JSON plus the sealed columns together. The UPDATE pins
+// provider, authType, the stored account email and the exact data and sealed
+// column values the merge was prepared against, so a concurrent operator edit
+// that lands between the read and the write matches zero rows and the merge is
+// rejected with an error instead of silently clobbering the row.
+//
+// fields carries only the OAuth-owned values; a nil value leaves the stored
+// field untouched, so an omitted refresh token is preserved. identity is the
+// stored account identity the flow was authorized against.
+func (r *Repo) MergeReconnectOAuthData(ctx context.Context, id, provider, authType, identity string, fields map[string]any) error {
+	snapshot, snapshotPair, err := r.rawConnectionSnapshot(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("connection %s no longer exists", id)
+		}
+		return fmt.Errorf("merge reconnect %s: snapshot: %w", id, err)
+	}
+	data := make(map[string]any)
+	if err := json.Unmarshal([]byte(snapshot), &data); err != nil {
+		return fmt.Errorf("merge reconnect %s: decode data: %w", id, err)
+	}
+	for _, name := range []string{"email", "accessToken", "apiKey", "idToken", "expiresAt", "refreshToken"} {
+		if value, ok := fields[name]; ok && value != nil {
+			data[name] = value
+		}
+	}
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("merge reconnect %s: marshal: %w", id, err)
+	}
+	// prepareSeal performs no writes: the plaintext merged payload never
+	// reaches the database before the guarded statement runs.
+	prepared, err := r.prepareSeal(id, string(encoded))
+	if err != nil {
+		return err
+	}
+	pair := prepared.sealedPair
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE providerConnections SET data = ?, `+sealedColumnsUpdate+`, updatedAt = ?
+			WHERE id = ? AND data = ? AND lower(trim(json_extract(data, '$.email'))) = ?
+			  AND provider = ? AND authType = ?
+			  AND COALESCE(secretWrappedDEK, '') = ? AND COALESCE(secretCiphertext, '') = ?
+			  AND COALESCE(tokenWrappedDEK, '') = ? AND COALESCE(tokenCiphertext, '') = ?
+			  AND COALESCE(refreshWrappedDEK, '') = ? AND COALESCE(refreshCiphertext, '') = ?`,
+		prepared.data, pair[0], pair[1], pair[2], pair[3], pair[4], pair[5],
+		nowUTC(), id, snapshot, strings.ToLower(strings.TrimSpace(identity)), provider, authType,
+		snapshotPair[0], snapshotPair[1], snapshotPair[2], snapshotPair[3], snapshotPair[4], snapshotPair[5],
+	)
+	if err != nil {
+		return fmt.Errorf("merge reconnect %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("connection %s changed while signing in (or its account no longer matches); nothing was written", id)
 	}
 	return nil
 }

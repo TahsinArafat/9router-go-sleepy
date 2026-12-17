@@ -66,7 +66,12 @@ jobs:
         env:
           TEST_PG_DSN: postgres://router:router@localhost:5432/router?sslmode=disable
         run: |
-          go test -tags=integration -count=1 \
+          # -p 1: both packages bootstrap the same PostgreSQL database, and
+          # CREATE ... IF NOT EXISTS is not concurrency-safe — run in parallel
+          # (go test's default across packages) they race on pg_class/pg_type
+          # ("duplicate key value violates unique constraint ..."), and a test
+          # in one package can observe the other's half-created schema.
+          go test -p 1 -tags=integration -count=1 \
             -run 'TestJSONShimDifferential|TestPortableScalarSQLDifferential|TestRenameProviderNodeCarriesReferences|TestPlansTableProbeAnswersOnBothEngines|TestDefaultPlanResolvesForKeyOnBothEngines|TestRequestDetailLoopWarningArrayPath|TestAuditQueryCaseFoldsOnBothEngines|TestPruneUsageHistoryRunsOnBothEngines|TestPostgresBootstrapWithoutRebind|TestPGReconnectMergeGuardedUpdate|TestPGGuardrailReadsFilterOnTheBoundBool|TestBoolColumnBindsPGDifferential|TestImportPreservesSeededValues|TestResetSequencesSkipsTextPrimaryKey' \
             ./internal/db/ ./internal/dbmigrate/ -v
 

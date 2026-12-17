@@ -76,7 +76,18 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add wiki/team.md
           git commit -m "wiki: refresh the contributors roster"
-          git push
+          # A push to main can land while this job is running, which makes a
+          # plain push a non-fast-forward rejection and fails the deploy. Retry
+          # on top of the new tip instead; when the newer main already carries
+          # the same roster the rebase drops the commit and the push is a no-op.
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            git fetch origin main
+            git rebase origin/main
+          done
+          exit 1
 
       - name: Generate site
         run: go run ./tools/sitegen -out _site

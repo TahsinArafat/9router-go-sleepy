@@ -16,6 +16,7 @@ on:
     paths:
       - "internal/db/**"
       - "internal/dbmigrate/**"
+      - ".github/workflows/pg-smoke.yml"
 
 jobs:
   pg-smoke:

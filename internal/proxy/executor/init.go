@@ -101,6 +101,9 @@ func RegisterAll() {
 	Register("bedrock-xai", func() Executor { return ForwardBedrock })
 	Register("azure", func() Executor { return ForwardAzure })
 	Register("commandcode", func() Executor { return ForwardCommandcode })
+	// Command Code Go: the OAuth sign-in's API key on the CLI's own
+	// /v1/generate lane with the 1.96.2 identity headers.
+	Register("commandcode-go", func() Executor { return ForwardCommandCodeGo })
 	// The documented Provider API surface: three lanes on one bearer, the lane
 	// chosen per model from the live catalogue's supported_endpoints.
 	Register("commandcode-goat", func() Executor { return ForwardCommandcodeGoat })
@@ -147,6 +150,11 @@ func RegisterAll() {
 	Register("tokenrouter", func() Executor { return ForwardOpenAI })
 	Register("trae", func() Executor { return ForwardTrae })
 	Register("windsurf", func() Executor { return ForwardWindsurf })
+	// Cursor speaks Connect RPC (protobuf frames over HTTP/2) on both the
+	// ChatService and AgentService endpoints, with a checksum-bound
+	// session: the shared passthrough cannot express the wire shape, the
+	// headers, or the session refresh.
+	Register("cursor", func() Executor { return ForwardCursor })
 	Register("zed", func() Executor { return ForwardZed })
 	Register("minimax-code", func() Executor { return ForwardMinimaxCode })
 	Register("minimax-code-global", func() Executor { return ForwardMinimaxCode })
